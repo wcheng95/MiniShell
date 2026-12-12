@@ -1,0 +1,17 @@
+# T102 — PWM-based ADC relative self-calibration
+
+Status: READY (2026-12-12). Follow AGENTS.md. Base on current main including T101. Mini-IV S02 experiment only; no resident firmware/API changes. Architect reported GPIO6 at PWM 2048: BM869s 1.6808 V, ESP-IDF calibrated mean 1.66745 V. Skip dedicated noise evaluation.
+
+## Design
+Extend external pwm utility with explicit cal command in loopback mode, only for characterized configuration GPIO4, 10 kHz requested, 12 bits, ADC GPIO6 or GPIO5 (separate session/table for each; verify wiring before running). Keep existing duty guard (3584 maximum), PWM-only and read behavior. User must confirm actual ADC input is within safe range before running. No 4095 sweep with ADC connected.
+
+Sweep 29 points at codes 0,128,...,3584, wait at least 200 ms per point, average 100 ADC raw readings using existing timing method. Use reference in microvolts derived from S01 BM869s endpoints: Vref_uV = -700 + round(3361600 * code / 4095), with signed/wide intermediates. Label this a relative calibration against previously measured PWM transfer, not a precision reference. Zero reference slightly negative is measurement offset, not a claim that GPIO generates negative voltage; clamp corrected physical voltage to zero if needed and document choice. PWM supply changes and ADC loading may invalidate transfer.
+
+Build a bounded RAM-only lookup table mapping averaged raw ADC code (retain fractional precision, e.g. sum of 100 samples) to reference microvolts. Piecewise linear interpolation; detect duplicate/nonmonotonic raw points, saturation and dead zones; do not divide by zero or claim calibration in ambiguous regions. Reject invalid table or explicitly mark affected ranges unavailable; no extrapolation beyond supported range. Preserve ESP-IDF calibrated mean and raw mean, add corrected voltage clearly labeled. Never use requested PWM code as corrected ADC output: correction must be a function of the actual ADC reading alone. No persistent storage or automatic calibration at startup. Recalibrate explicitly after power/setup changes.
+
+On success restore previous guarded duty and settle before displaying readings; on failure discard new table and drive duty zero (report failure if unable). Do not expose partially built table. Keep current 100 sample min/max diagnostics unchanged; no additional noise analysis. Provide cal status or clear if useful but avoid unnecessary UI. Keep ELF import restrictions and bounded stack/storage; no float printf dependency.
+
+## Acceptance
+Host tests for interpolation at knots and between knots, monotonic/duplicate/saturation handling, out-of-range behavior, signed reference and overflow, failure cleanup, restored duty, and legacy behavior. Run Linux CTest and external PWM ELF build and inspection. No resident rebuild required for deployment because API unchanged. Architect uploads pwm.app.elf as /flash/apps/pwm.elf via WebFS, runs pwm 4 10000 12 6 then cal, and compares corrected and original readings against BM869s at non-knot codes e.g. 576, 1088, 2112, 3136, 3520. Check midpoint 2048 again for continuity, but not as independent validation. No fixed accuracy guarantee until measured. Record exact commands/results and push one reviewable commit on codex/T102-adc-self-calibration. Do not claim hardware acceptance.
+
+No ADC service changes, radio changes, op-amp selection, CT-02 changes or noise study.
