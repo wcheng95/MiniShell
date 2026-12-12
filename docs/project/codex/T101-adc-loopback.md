@@ -10,3 +10,6 @@ Extend existing external pwm utility; preserve old invocation and behavior. Opti
 
 ## Tests
 Host tests: API optional tail, unsupported calibration, bounds, two channels, pin conflicts both ways, failure/cleanup, parser, duty guard, legacy PWM invocation. Linux CTest, ADV firmware and external ELF build/inspection, old offsets. Check ESP-IDF ADC unit compatibility and report unresolved hardware issues. Architect compares BM869s measured voltage to ADC raw and calibrated results at codes 0,512,1024,1536,2048,2560,3072,3584, with actual ADC pin voltage checked and no full-scale PWM. Existing 10k/1uF RC unchanged. Document exact tests and commands in this packet, push one reviewable commit on codex/T101-adc-loopback. No hardware acceptance claims until reported.
+
+## T100 cleanup follow-up (2026-12-12)
+Hardware report: PWM quit returns to shell but prints `pwm: close failed`; architect confirms GPIO4 goes low and PWM can be reopened normally. Identify the failing cleanup operation with diagnostic error codes, verify ESP-IDF timer pause/deconfigure requirements, and fix cleanup without masking errors or affecting backlight. Add regression coverage where feasible and repeat quit/reopen on hardware. T100 remains pending full hardware acceptance.
