@@ -3,6 +3,9 @@
 #include <stdint.h>
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "esp_rom_gpio.h"
+#include "soc/gpio_sig_map.h"
 
 static bool line_available_to_apps(uint32_t line_id)
 {
@@ -129,6 +132,62 @@ static mini_result_t digital_close(void *ctx, minishell_backend_digital_t line)
     return gpio_reset_pin(gpio) == ESP_OK ? MINI_OK : MINI_ERR_IO;
 }
 
+/* M5GFX owns channel 7/timer 3 for the backlight. */
+#define PWM_MODE LEDC_LOW_SPEED_MODE
+#define PWM_TIMER LEDC_TIMER_0
+#define PWM_CHANNEL LEDC_CHANNEL_0
+static uint32_t pwm_gpio;
+static bool pwm_active;
+static mini_result_t adv_pwm_close(void *ctx)
+{
+    (void)ctx;
+    if (!pwm_active) return MINI_ERR_BAD_HANDLE;
+    pwm_active = false;
+    esp_err_t stopped = ledc_stop(PWM_MODE, PWM_CHANNEL, 0);
+    esp_err_t level = gpio_set_level((gpio_num_t)pwm_gpio, 0);
+    esp_rom_gpio_connect_out_signal(pwm_gpio, SIG_GPIO_OUT_IDX, false, false);
+    esp_err_t direction = gpio_set_direction((gpio_num_t)pwm_gpio, GPIO_MODE_OUTPUT);
+    ledc_timer_config_t timer = {.speed_mode = PWM_MODE, .timer_num = PWM_TIMER,
+                                  .deconfigure = true};
+    esp_err_t released = ledc_timer_config(&timer);
+    return stopped == ESP_OK && level == ESP_OK && direction == ESP_OK && released == ESP_OK
+               ? MINI_OK : MINI_ERR_IO;
+}
+static mini_result_t adv_pwm_open(void *ctx, uint32_t line, uint32_t frequency,
+                                  uint32_t bits, uint32_t *actual)
+{
+    (void)ctx;
+    if (pwm_active) return MINI_ERR_TOO_MANY_OPEN;
+    if (!line_available_to_apps(line) || !GPIO_IS_VALID_OUTPUT_GPIO(line)) return MINI_ERR_ACCESS;
+    if (!frequency || bits < 1u || bits > SOC_LEDC_TIMER_BIT_WIDTH) return MINI_ERR_INVALID;
+    ledc_timer_config_t timer = {.speed_mode = PWM_MODE, .timer_num = PWM_TIMER,
+        .duty_resolution = (ledc_timer_bit_t)bits, .freq_hz = frequency,
+        .clk_cfg = LEDC_USE_APB_CLK};
+    if (ledc_timer_config(&timer) != ESP_OK) return MINI_ERR_INVALID;
+    pwm_gpio = line; pwm_active = true;
+    if (gpio_set_level((gpio_num_t)line, 0) != ESP_OK ||
+        gpio_set_direction((gpio_num_t)line, GPIO_MODE_OUTPUT) != ESP_OK) {
+        (void)adv_pwm_close(NULL); return MINI_ERR_IO;
+    }
+    ledc_channel_config_t channel = {.gpio_num = (int)line, .speed_mode = PWM_MODE,
+        .channel = PWM_CHANNEL, .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = PWM_TIMER, .duty = 0, .hpoint = 0};
+    if (ledc_channel_config(&channel) != ESP_OK) {
+        (void)adv_pwm_close(NULL); return MINI_ERR_IO;
+    }
+    *actual = ledc_get_freq(PWM_MODE, PWM_TIMER);
+    if (!*actual) { (void)adv_pwm_close(NULL); return MINI_ERR_IO; }
+    return MINI_OK;
+}
+static mini_result_t adv_pwm_duty(void *ctx, uint32_t duty)
+{
+    (void)ctx;
+    if (!pwm_active) return MINI_ERR_BAD_HANDLE;
+    if (ledc_set_duty(PWM_MODE, PWM_CHANNEL, duty) != ESP_OK ||
+        ledc_update_duty(PWM_MODE, PWM_CHANNEL) != ESP_OK) return MINI_ERR_IO;
+    return MINI_OK;
+}
+
 void adv_digital_io_configure(minishell_services_port_t *port)
 {
     if (port == NULL) return;
@@ -140,4 +199,7 @@ void adv_digital_io_configure(minishell_services_port_t *port)
     port->digital_io_read = digital_read;
     port->digital_io_write = digital_write;
     port->digital_io_close = digital_close;
+    port->pwm_open = adv_pwm_open;
+    port->pwm_set_duty = adv_pwm_duty;
+    port->pwm_close = adv_pwm_close;
 }

@@ -407,6 +407,25 @@ typedef struct {
     mini_result_t (*close)(mini_digital_io_t line);
 } mini_digital_io_api_t;
 
+/* One foreground-app-owned hardware PWM output. Duty starts at zero. */
+#define MINI_PWM_CAP_OUTPUT (1ull << 0)
+typedef uint32_t mini_pwm_t;
+#define MINI_PWM_INVALID ((mini_pwm_t)0u)
+typedef struct {
+    uint32_t struct_size;
+    uint32_t line_id;
+    uint32_t frequency_hz;
+    uint32_t resolution_bits;
+} mini_pwm_config_t;
+typedef struct {
+    uint32_t struct_size;
+    uint64_t capabilities;
+    mini_result_t (*open)(const mini_pwm_config_t *config, mini_pwm_t *out_pwm,
+                          uint32_t *out_actual_frequency_hz);
+    mini_result_t (*set_duty)(mini_pwm_t pwm, uint32_t duty);
+    mini_result_t (*close)(mini_pwm_t pwm);
+} mini_pwm_api_t;
+
 #define MINI_SERIAL_CAP_READ   (1ull << 0)
 #define MINI_SERIAL_CAP_WRITE  (1ull << 1)
 
@@ -443,6 +462,7 @@ typedef struct {
     const mini_audio_api_t *audio;
     const mini_digital_io_api_t *digital_io;
     const mini_serial_api_t *serial;
+    const mini_pwm_api_t *pwm; /* Optional tail; check struct_size. */
 } mini_api_t;
 
 MINI_IMPORT const mini_api_t *mini_api_get(void);

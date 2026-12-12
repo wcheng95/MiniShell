@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+project(pwm)
+include(elf_loader)
+set(ELF_LIBS "-Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/pwm.ld")
+project_elf(pwm)

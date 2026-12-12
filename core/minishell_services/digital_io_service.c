@@ -48,7 +48,7 @@ static digital_line_state_t *find_handle(mini_digital_io_t handle)
     return NULL;
 }
 
-static bool line_is_open(uint32_t line_id)
+bool minishell_digital_line_is_open(uint32_t line_id)
 {
     for (size_t i = 0u; i < MINI_DIGITAL_IO_MAX_OPEN; ++i) {
         if (s_lines[i].open && s_lines[i].line_id == line_id) return true;
@@ -89,7 +89,7 @@ static mini_result_t digital_open(const mini_digital_io_config_t *config,
     uint64_t capability = mode_capability(config->mode);
     if (capability == 0u) return MINI_ERR_INVALID;
     if ((s_api.capabilities & capability) == 0u) return MINI_ERR_UNSUPPORTED;
-    if (line_is_open(config->line_id)) return MINI_ERR_EXISTS;
+    if (minishell_digital_line_is_open(config->line_id) || minishell_pwm_line_is_open(config->line_id)) return MINI_ERR_EXISTS;
 
     digital_line_state_t *slot = find_free_slot();
     if (slot == NULL) return MINI_ERR_TOO_MANY_OPEN;
@@ -193,3 +193,60 @@ void minishell_digital_io_service_app_end(void)
 
 bool minishell_digital_io_service_available(void) { return s_available; }
 const mini_digital_io_api_t *minishell_digital_io_service_api(void) { return &s_api; }
+
+/* PWM and Digital I/O share the same foreground GPIO namespace. */
+static mini_pwm_t pwm_handle;
+static mini_pwm_t pwm_next = 1u;
+static uint32_t pwm_line, pwm_max;
+static bool pwm_available;
+static mini_result_t pwm_open(const mini_pwm_config_t *c, mini_pwm_t *out, uint32_t *actual)
+{
+    const minishell_services_port_t *p = minishell_services_port();
+    if (!out || !actual) return MINI_ERR_INVALID;
+    *out = MINI_PWM_INVALID; *actual = 0;
+    if (!c || c->struct_size < MINI_FIELD_END(mini_pwm_config_t, resolution_bits) ||
+        !c->frequency_hz || !c->resolution_bits || c->resolution_bits > 31u)
+        return MINI_ERR_INVALID;
+    if (pwm_handle) return MINI_ERR_TOO_MANY_OPEN;
+    if (minishell_digital_line_is_open(c->line_id)) return MINI_ERR_EXISTS;
+    mini_result_t r = p->pwm_open(p->ctx, c->line_id, c->frequency_hz,
+                                  c->resolution_bits, actual);
+    if (r != MINI_OK) return r;
+    if (!*actual) { (void)p->pwm_close(p->ctx); return MINI_ERR_IO; }
+    pwm_line = c->line_id; pwm_max = (1u << c->resolution_bits) - 1u;
+    pwm_handle = pwm_next++;
+    if (!pwm_next) pwm_next = 1u;
+    *out = pwm_handle;
+    return MINI_OK;
+}
+static mini_result_t pwm_set_duty(mini_pwm_t h, uint32_t duty)
+{
+    const minishell_services_port_t *p = minishell_services_port();
+    if (!h || h != pwm_handle) return MINI_ERR_BAD_HANDLE;
+    if (duty > pwm_max) return MINI_ERR_INVALID;
+    return p->pwm_set_duty(p->ctx, duty);
+}
+static mini_result_t pwm_close(mini_pwm_t h)
+{
+    const minishell_services_port_t *p = minishell_services_port();
+    if (!h || h != pwm_handle) return MINI_ERR_BAD_HANDLE;
+    pwm_handle = MINI_PWM_INVALID;
+    return p->pwm_close(p->ctx);
+}
+static const mini_pwm_api_t pwm_api = {
+    .struct_size = sizeof(pwm_api), .capabilities = MINI_PWM_CAP_OUTPUT,
+    .open = pwm_open, .set_duty = pwm_set_duty, .close = pwm_close
+};
+bool minishell_pwm_line_is_open(uint32_t line) { return pwm_handle && pwm_line == line; }
+bool minishell_pwm_service_available(void) { return pwm_available; }
+const mini_pwm_api_t *minishell_pwm_service_api(void) { return &pwm_api; }
+void minishell_pwm_service_configure(void)
+{
+    const minishell_services_port_t *p = minishell_services_port();
+    pwm_handle = MINI_PWM_INVALID;
+    pwm_available = p->pwm_open && p->pwm_set_duty && p->pwm_close;
+}
+void minishell_pwm_service_app_end(void)
+{
+    if (pwm_handle) (void)pwm_close(pwm_handle);
+}

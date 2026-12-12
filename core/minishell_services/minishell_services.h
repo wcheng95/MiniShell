@@ -165,6 +165,11 @@ typedef struct {
     mini_result_t (*serial_close)(void *ctx, minishell_backend_serial_t serial);
     /* Optional private provider table; service translates provider handles. */
     const mini_audio_tone_api_t *audio_tone;
+    /* Optional hardware PWM provider. Close consumes the handle on all results. */
+    mini_result_t (*pwm_open)(void *ctx, uint32_t line, uint32_t frequency,
+                              uint32_t bits, uint32_t *actual);
+    mini_result_t (*pwm_set_duty)(void *ctx, uint32_t duty);
+    mini_result_t (*pwm_close)(void *ctx);
 } minishell_services_port_t;
 
 /* Configure the resident service layer. Safe to call again in host tests. */

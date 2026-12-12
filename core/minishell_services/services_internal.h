@@ -57,3 +57,10 @@ void minishell_serial_service_configure(void);
 void minishell_serial_service_app_end(void);
 bool minishell_serial_service_available(void);
 const mini_serial_api_t *minishell_serial_service_api(void);
+
+const mini_pwm_api_t *minishell_pwm_service_api(void);
+bool minishell_pwm_service_available(void);
+void minishell_pwm_service_configure(void);
+void minishell_pwm_service_app_end(void);
+bool minishell_pwm_line_is_open(uint32_t line);
+bool minishell_digital_line_is_open(uint32_t line);

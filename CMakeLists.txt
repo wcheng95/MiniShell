@@ -1025,3 +1025,12 @@ target_include_directories(ft8_waterfall_adapter_unit PRIVATE include apps/ft8/i
     apps/ft8/src/presentation_profile)
 target_compile_options(ft8_waterfall_adapter_unit PRIVATE -Wall -Wextra -Werror -Wpedantic -UNDEBUG)
 add_test(NAME ft8_waterfall_adapter_unit COMMAND ft8_waterfall_adapter_unit)
+
+add_executable(pwm_service_test tests/pwm_service_test.c ${MINISHELL_SERVICE_SOURCES})
+target_include_directories(pwm_service_test PRIVATE include core/minishell_services)
+target_compile_options(pwm_service_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME pwm_service COMMAND pwm_service_test)
+add_executable(pwm_utility_test tests/pwm_utility_test.c)
+target_include_directories(pwm_utility_test PRIVATE include)
+target_compile_options(pwm_utility_test PRIVATE -Wall -Wextra -Werror)
+add_test(NAME pwm_utility COMMAND pwm_utility_test)
