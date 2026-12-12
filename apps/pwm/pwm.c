@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "minishell/api.h"
+#include "pwm_cal.h"
 
 #define FIELD_END(t, f) (offsetof(t, f) + sizeof(((t *)0)->f))
 
@@ -29,50 +30,116 @@ static void status(const mini_console_api_t *c, uint32_t hz, uint32_t bits, uint
     number(c, bits); c->write(" bits, duty "); number(c, duty);
     c->write(" (not a physical measurement)\n");
 }
+typedef struct {
+    uint32_t sum, mv_sum, min, max, spacing_min, spacing_max;
+    int calibrated;
+} adc_stats_t;
+static pwm_cal_table_t calibration, candidate;
+static uint32_t sweep_sums[PWM_CAL_POINTS];
+static uint8_t sweep_clipped[PWM_CAL_POINTS];
+
 /* 137 us avoids deliberately sampling the same 10 kHz phase each time.
  * The scheduler and ADC conversion time can add jitter; this is not a filter. */
-static mini_result_t sample_adc(const mini_api_t *api, mini_adc_t adc)
+static mini_result_t sample_adc(const mini_api_t *api, mini_adc_t adc, adc_stats_t *stats)
 {
-    uint32_t sum = 0, mv_sum = 0, min = 4095, max = 0;
-    int calibrated = 1;
-    uint64_t previous = 0; uint32_t spacing_min = UINT32_MAX, spacing_max = 0;
-    for (unsigned i = 0; i < 100; ++i) {
+    adc_stats_t st = {.min = 4095, .spacing_min = UINT32_MAX, .calibrated = 1};
+    uint64_t previous = 0;
+    for (unsigned i = 0; i < PWM_CAL_SAMPLES; ++i) {
         mini_adc_sample_t sample = {.struct_size = sizeof(sample)};
         uint64_t start = api->time_location->monotonic_us();
         if (i) {
             uint64_t delta = start - previous;
             uint32_t spacing = delta > UINT32_MAX ? UINT32_MAX : (uint32_t)delta;
-            if (spacing < spacing_min) spacing_min = spacing;
-            if (spacing > spacing_max) spacing_max = spacing;
+            if (spacing < st.spacing_min) st.spacing_min = spacing;
+            if (spacing > st.spacing_max) st.spacing_max = spacing;
         }
         previous = start;
         mini_result_t r = api->adc->read(adc, &sample);
-        if (r != MINI_OK) return r;
-        sum += sample.raw;
-        if (sample.raw < min) min = sample.raw;
-        if (sample.raw > max) max = sample.raw;
-        if (!sample.millivolts_valid || sample.millivolts > UINT32_MAX - mv_sum) calibrated = 0;
-        else mv_sum += sample.millivolts;
-        if (i != 99) while (api->time_location->monotonic_us() - start < 137u) { }
+        if (r != MINI_OK || sample.raw > 4095u) return r == MINI_OK ? MINI_ERR_IO : r;
+        st.sum += sample.raw;
+        if (sample.raw < st.min) st.min = sample.raw;
+        if (sample.raw > st.max) st.max = sample.raw;
+        if (!sample.millivolts_valid || sample.millivolts > UINT32_MAX - st.mv_sum) st.calibrated = 0;
+        else st.mv_sum += sample.millivolts;
+        if (i != PWM_CAL_SAMPLES - 1u)
+            while (api->time_location->monotonic_us() - start < 137u) { }
     }
-    const mini_console_api_t *c = api->console;
-    c->write("ADC 100 samples; target start spacing >=137us, observed ");
-    number(c, spacing_min); c->write(".."); number(c, spacing_max);
-    c->write("us; scheduling may vary\nraw mean ");
-    number(c, sum / 100u); c->write(".");
-    if (sum % 100u < 10u) c->write("0");
-    number(c, sum % 100u); c->write(" min "); number(c, min); c->write(" max "); number(c, max);
-    if (calibrated) {
-        c->write("; calibrated mean "); number(c, mv_sum / 100u); c->write(".");
-        if (mv_sum % 100u < 10u) c->write("0");
-        number(c, mv_sum % 100u); c->write(" mV");
-    } else c->write("; calibrated mV unavailable");
-    c->write("\nAveraging does not remove systematic error.\n");
+    *stats = st;
     return MINI_OK;
+}
+static void show_sample(const mini_console_api_t *c, const adc_stats_t *st)
+{
+    c->write("ADC 100 samples; target start spacing >=137us, observed ");
+    number(c, st->spacing_min); c->write(".."); number(c, st->spacing_max);
+    c->write("us; scheduling may vary\nraw mean ");
+    number(c, st->sum / 100u); c->write(".");
+    if (st->sum % 100u < 10u) c->write("0");
+    number(c, st->sum % 100u); c->write(" min "); number(c, st->min); c->write(" max "); number(c, st->max);
+    if (st->calibrated) {
+        c->write("; calibrated mean "); number(c, st->mv_sum / 100u); c->write(".");
+        if (st->mv_sum % 100u < 10u) c->write("0");
+        number(c, st->mv_sum % 100u); c->write(" mV");
+    } else c->write("; calibrated mV unavailable");
+    if (calibration.valid) {
+        uint32_t uv;
+        if (pwm_cal_interpolate(&calibration, st->sum, &uv)) {
+            c->write("; relative corrected "); number(c, uv); c->write(" uV");
+        } else c->write("; relative correction unavailable (outside calibrated range)");
+    }
+    c->write("\nAveraging does not remove systematic error.\n");
+}
+static mini_result_t settle(const mini_api_t *api)
+{
+    uint64_t started = api->time_location->monotonic_us();
+    mini_result_t r = api->time_location->sleep_ms(200);
+    if (r == MINI_OK)
+        while (api->time_location->monotonic_us() - started < 200000u) { }
+    return r;
+}
+static int run_calibration(const mini_api_t *api, mini_pwm_t pwm, mini_adc_t adc, uint32_t *duty)
+{
+    const mini_console_api_t *c = api->console;
+    adc_stats_t st;
+    calibration.valid = 0;
+    c->write("Relative calibration sweep: 29 points, please wait.\n");
+    for (uint32_t i = 0; i < PWM_CAL_POINTS; ++i) {
+        uint32_t code = i * 128u;
+        if (api->pwm->set_duty(pwm, code) != MINI_OK || settle(api) != MINI_OK ||
+            sample_adc(api, adc, &st) != MINI_OK) goto failure;
+        sweep_sums[i] = st.sum;
+        sweep_clipped[i] = (uint8_t)((st.min == 0u ? PWM_CAL_CLIPPED_LOW : 0u) |
+                                     (st.max == 4095u ? PWM_CAL_CLIPPED_HIGH : 0u));
+    }
+    if (!pwm_cal_build(&candidate, sweep_sums, sweep_clipped)) goto failure;
+    if (api->pwm->set_duty(pwm, *duty) != MINI_OK || settle(api) != MINI_OK ||
+        sample_adc(api, adc, &st) != MINI_OK) goto failure;
+    calibration = candidate;
+    c->write("Relative calibration ready; restored prior duty.\n");
+    c->write("Supported raw mean: ");
+    uint32_t low = calibration.raw_sum[calibration.first], high = calibration.raw_sum[calibration.last];
+    number(c, low / 100u); c->write(".");
+    if (low % 100u < 10u) c->write("0");
+    number(c, low % 100u);
+    c->write(".."); number(c, high / 100u); c->write(".");
+    if (high % 100u < 10u) c->write("0");
+    number(c, high % 100u); c->write("\n");
+    if (calibration.first || calibration.last != PWM_CAL_POINTS - 1u)
+        c->write("Saturated endpoint range excluded; no extrapolation.\n");
+    show_sample(c, &st);
+    return 1;
+failure:
+    c->write("Relative calibration failed; new table discarded.\n");
+    if (api->pwm->set_duty(pwm, 0) != MINI_OK) {
+        c->write("pwm: unable to drive duty zero; closing output.\n"); return -1;
+    }
+    *duty = 0;
+    c->write("PWM duty set to zero.\n");
+    return 0;
 }
 
 int main(int argc, char **argv)
 {
+    calibration.valid = 0; candidate.valid = 0;
     const mini_api_t *api = mini_api_get();
     if (!api || api->api_version != MINISHELL_API_VERSION || !api->console || !api->console->write) return 2;
     const mini_console_api_t *c = api->console;
@@ -121,9 +188,9 @@ int main(int argc, char **argv)
         c->write("; verify actual ADC voltage and wiring.\n");
     }
     status(c, hz, cfg.resolution_bits, duty);
-    c->write(loopback ? "Enter duty, read, status, or quit; Esc exits.\n> " :
+    c->write(loopback ? "Enter duty, read, cal, status, or quit; Esc exits.\n> " :
                         "Enter duty, status, or quit; Esc exits.\n> ");
-    char line[32]; size_t length = 0; int overflow = 0, result = 0;
+    char line[32]; size_t length = 0; int overflow = 0, result = 0, cal_pending = 0;
     for (;;) {
         mini_key_event_t ev = {.struct_size = sizeof(ev)};
         if (api->input->key->read(&ev, MINI_WAIT_FOREVER) != MINI_OK) { result = 4; break; }
@@ -136,9 +203,24 @@ int main(int argc, char **argv)
         } else if (ev.type == MINI_KEY_EVENT_SPECIAL && ev.key == MINI_KEY_ENTER) {
             line[length] = 0; c->write("\n");
             if (!overflow && !strcmp(line, "quit")) break;
-            if (!overflow && !strcmp(line, "status")) status(c, hz, cfg.resolution_bits, duty);
+            if (cal_pending) {
+                cal_pending = 0;
+                if (!overflow && !strcmp(line, "yes")) {
+                    if (run_calibration(api, handle, adc, &duty) < 0) { result = 5; break; }
+                } else c->write("Relative calibration cancelled.\n");
+            } else if (loopback && !overflow && !strcmp(line, "cal")) {
+                if (cfg.line_id != 4u || cfg.frequency_hz != 10000u || cfg.resolution_bits != 12u ||
+                    (adc_line != 5u && adc_line != 6u))
+                    c->write("pwm: calibration requires GPIO4 10000 Hz 12 bits and ADC GPIO5 or GPIO6.\n");
+                else {
+                    c->write("Confirm ADC input voltage and wiring are safe; type yes to sweep 0..3584: ");
+                    cal_pending = 1;
+                }
+            } else if (!overflow && !strcmp(line, "status")) status(c, hz, cfg.resolution_bits, duty);
             else if (loopback && !overflow && !strcmp(line, "read")) {
-                if (sample_adc(api, adc) != MINI_OK) c->write("pwm: ADC read failed\n");
+                adc_stats_t st;
+                if (sample_adc(api, adc, &st) != MINI_OK) c->write("pwm: ADC read failed\n");
+                else show_sample(c, &st);
             } else {
                 uint32_t next;
                 if (overflow || !pwm_parse_uint(line, &next) || (loopback && next > duty_limit) ||
@@ -147,13 +229,10 @@ int main(int argc, char **argv)
                 else {
                     duty = next; status(c, hz, cfg.resolution_bits, duty);
                     if (loopback) {
-                        uint64_t started = api->time_location->monotonic_us();
-                        mini_result_t waited = api->time_location->sleep_ms(200);
-                        if (waited == MINI_OK) {
-                            while (api->time_location->monotonic_us() - started < 200000u) { }
-                        }
-                        if (waited != MINI_OK || sample_adc(api, adc) != MINI_OK)
+                        adc_stats_t st;
+                        if (settle(api) != MINI_OK || sample_adc(api, adc, &st) != MINI_OK)
                             c->write("pwm: settle or ADC read failed\n");
+                        else show_sample(c, &st);
                     }
                 }
             }

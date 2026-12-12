@@ -33,3 +33,25 @@ at least 137 µs apart using the monotonic clock, and the observed minimum and
 maximum spacing are shown; scheduler jitter and conversion time may change
 spacing, and averaging does not remove systematic error. `quit` or Esc closes
 both handles. PWM-only invocation is unchanged.
+
+## Relative ADC calibration
+
+In a `pwm 4 10000 12 6` session (or ADC GPIO5), type `cal` and confirm with
+`yes` only after checking that wiring and the actual ADC input voltage are safe
+throughout the sweep. Calibration uses codes 0 through 3584 in steps of 128,
+with the same settling and 100-sample timing as `read`. No code 4095 is used.
+It restores and settles the previous duty on success. A failed calibration
+invalidates the session table and attempts to set duty to zero; failure to do so
+is reported and closes the session.
+
+The RAM-only table maps measured ADC raw means to a relative voltage derived
+from the previously measured S01 PWM endpoints, not a precision reference.
+Saturated endpoints are excluded; duplicate, nonmonotonic or clipped interior
+points reject the table. The utility reports the supported raw range and does
+not extrapolate. Its reference at code zero is -700 µV, a measurement offset;
+corrected physical voltage is clamped to zero when negative. `read` and duty
+changes retain the raw and ESP-IDF calibrated measurements and additionally
+show relative corrected microvolts when the reading is in range. Each ADC pin
+and session needs its own explicit calibration. Supply or ADC loading changes
+can invalidate the PWM transfer; recalibrate after setup or power changes.
+No accuracy guarantee is made until measured independently.

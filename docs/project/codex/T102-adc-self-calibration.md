@@ -15,3 +15,73 @@ On success restore previous guarded duty and settle before displaying readings; 
 Host tests for interpolation at knots and between knots, monotonic/duplicate/saturation handling, out-of-range behavior, signed reference and overflow, failure cleanup, restored duty, and legacy behavior. Run Linux CTest and external PWM ELF build and inspection. No resident rebuild required for deployment because API unchanged. Architect uploads pwm.app.elf as /flash/apps/pwm.elf via WebFS, runs pwm 4 10000 12 6 then cal, and compares corrected and original readings against BM869s at non-knot codes e.g. 576, 1088, 2112, 3136, 3520. Check midpoint 2048 again for continuity, but not as independent validation. No fixed accuracy guarantee until measured. Record exact commands/results and push one reviewable commit on codex/T102-adc-self-calibration. Do not claim hardware acceptance.
 
 No ADC service changes, radio changes, op-amp selection, CT-02 changes or noise study.
+
+## Codex implementation handoff
+
+Status: REVIEW, with the Linux Serial test failure below requiring supervisor
+attention. Commit reference: the commit containing this handoff on
+`codex/T102-adc-self-calibration`; the SHA is supplied with the push.
+
+### Implementation summary and files changed
+
+`apps/pwm/pwm.c` adds a confirmed `cal` command only for the characterized
+PWM4/10 kHz/12-bit and ADC5 or ADC6 session. It sweeps 29 guarded points,
+settles and samples each, constructs a session-local table from 100-sample raw
+sums, restores and settles the prior duty before publishing the result, and
+shows corrected microvolts alongside existing raw and ESP-IDF results. A failed
+attempt invalidates the table and attempts duty zero; inability to do so is
+reported and closes the session. The table is never shared between sessions.
+
+`apps/pwm/pwm_cal.c` and `.h` implement bounded integer reference generation
+and interpolation. Clipped endpoint points are excluded and their raw ranges
+are not extrapolated; any clipped interior point, duplicate or nonmonotonic raw
+mean rejects the table. Negative corrected physical voltage is clamped to zero.
+The S01 transfer is a relative reference; supply and loading changes can make
+it stale. `apps/pwm/README.md` describes operation and limits. External ELF
+build files include the local calibration code, local `memcpy`, and compiler
+runtime division support. `tests/pwm_cal_test.c`, `tests/pwm_utility_test.c`
+and `CMakeLists.txt` cover interpolation and interactive behavior.
+
+### Behavior and invariants preserved
+
+Existing PWM-only and loopback `read` behavior, the 3584 duty ceiling, raw
+mean/min/max, and ESP-IDF calibrated output remain. Corrected voltage is a
+function of the actual sampled ADC mean, never the current requested duty.
+Calibration requires explicit confirmation; no data is persisted. No resident
+firmware or public API, radio code, analog design, or noise study was changed.
+
+### Tests and results
+
+- `cmake -S . -B build-linux && cmake --build build-linux -j4` — passed after
+  correcting an intermediate test-source indentation build error.
+- `ctest --test-dir build-linux --output-on-failure` — **135/136 passed**.
+  Existing `linux_serial_unit` failed at `tests/linux_serial_test.c:67`: its
+  filled-PTY write expected timeout and zero bytes. Repeating the test five
+  times without tracing failed at the same assertion, including outside the
+  sandbox. `strace -o /tmp/t102-serial-strace.log -e trace=write,poll,ioctl
+  build-linux/linux_serial_unit` passed; the traced run observed `EAGAIN`, a
+  20 ms poll timeout, then `EAGAIN`. This suggests timing sensitivity, but does
+  not establish the untraced failure's cause. No serial code or test changed.
+- After final changes, `cmake --build build-linux -j4 && ctest --test-dir
+  build-linux -R '^pwm_(utility|cal)$' --output-on-failure` — 2/2 passed.
+  Tests include all knots, between-knot interpolation, bounds, signed and
+  overflow cases, clipping/duplicates/nonmonotonicity, confirmation, restore,
+  failure-to-zero, failed zero, table invalidation and legacy invocation.
+- `source /home/wei/projects/esp-idf/export.sh && idf.py -C
+  platform/adv/elf_apps/pwm elf` — passed. `python3
+  tests/minicw_elf_inspect.py platform/adv/elf_apps/pwm/build/pwm.app.elf`
+  passed: sole import `mini_api_get`, 71 loader-mapped relocations and aligned
+  sections. An intermediate inspection detected compiler-generated `memcpy`;
+  adding it to the ELF-local routines resolved the unsupported import.
+- No resident build is required for this external-only task.
+
+### Hardware/manual validation and risks
+
+Upload the generated `pwm.app.elf` to `/flash/apps/pwm.elf` via WebFS. Check
+ADC input voltage and wiring, run `pwm 4 10000 12 6`, enter `cal` and confirm,
+then compare corrected and original values with BM869s at non-knot codes 576,
+1088, 2112, 3136 and 3520. Check 2048 for continuity, not independent
+validation. Do not use code 4095 with ADC connected. Verify GPIO5 separately
+if used. Results, clipping limits, supply/loading dependence, calibration
+accuracy and the timing of real samples are unverified on hardware. No accuracy
+or hardware acceptance is claimed.
