@@ -89,7 +89,7 @@ static mini_result_t digital_open(const mini_digital_io_config_t *config,
     uint64_t capability = mode_capability(config->mode);
     if (capability == 0u) return MINI_ERR_INVALID;
     if ((s_api.capabilities & capability) == 0u) return MINI_ERR_UNSUPPORTED;
-    if (minishell_digital_line_is_open(config->line_id) || minishell_pwm_line_is_open(config->line_id)) return MINI_ERR_EXISTS;
+    if (minishell_digital_line_is_open(config->line_id) || minishell_pwm_line_is_open(config->line_id) || minishell_adc_line_is_open(config->line_id)) return MINI_ERR_EXISTS;
 
     digital_line_state_t *slot = find_free_slot();
     if (slot == NULL) return MINI_ERR_TOO_MANY_OPEN;
@@ -208,7 +208,7 @@ static mini_result_t pwm_open(const mini_pwm_config_t *c, mini_pwm_t *out, uint3
         !c->frequency_hz || !c->resolution_bits || c->resolution_bits > 31u)
         return MINI_ERR_INVALID;
     if (pwm_handle) return MINI_ERR_TOO_MANY_OPEN;
-    if (minishell_digital_line_is_open(c->line_id)) return MINI_ERR_EXISTS;
+    if (minishell_digital_line_is_open(c->line_id) || minishell_adc_line_is_open(c->line_id)) return MINI_ERR_EXISTS;
     mini_result_t r = p->pwm_open(p->ctx, c->line_id, c->frequency_hz,
                                   c->resolution_bits, actual);
     if (r != MINI_OK) return r;
@@ -249,4 +249,76 @@ void minishell_pwm_service_configure(void)
 void minishell_pwm_service_app_end(void)
 {
     if (pwm_handle) (void)pwm_close(pwm_handle);
+}
+
+#define MINI_ADC_MAX_OPEN 2u
+typedef struct { mini_adc_t handle; uint32_t line; } adc_state_t;
+static adc_state_t adc_states[MINI_ADC_MAX_OPEN];
+static mini_adc_t adc_next = 1u;
+static bool adc_available;
+static adc_state_t *adc_find(mini_adc_t h)
+{
+    for (size_t i = 0; i < MINI_ADC_MAX_OPEN; ++i)
+        if (h && adc_states[i].handle == h) return &adc_states[i];
+    return NULL;
+}
+bool minishell_adc_line_is_open(uint32_t line)
+{
+    for (size_t i = 0; i < MINI_ADC_MAX_OPEN; ++i)
+        if (adc_states[i].handle && adc_states[i].line == line) return true;
+    return false;
+}
+static mini_result_t adc_open(const mini_adc_config_t *c, mini_adc_t *out)
+{
+    if (!out) return MINI_ERR_INVALID;
+    *out = MINI_ADC_INVALID;
+    if (!c || c->struct_size < MINI_FIELD_END(mini_adc_config_t, line_id)) return MINI_ERR_INVALID;
+    if (minishell_adc_line_is_open(c->line_id) || minishell_pwm_line_is_open(c->line_id) ||
+        minishell_digital_line_is_open(c->line_id)) return MINI_ERR_EXISTS;
+    adc_state_t *slot = NULL;
+    for (size_t i = 0; i < MINI_ADC_MAX_OPEN; ++i)
+        if (!adc_states[i].handle) { slot = &adc_states[i]; break; }
+    if (!slot) return MINI_ERR_TOO_MANY_OPEN;
+    const minishell_services_port_t *p = minishell_services_port();
+    mini_result_t r = p->adc_open(p->ctx, c->line_id);
+    if (r != MINI_OK) return r;
+    while (!adc_next || adc_find(adc_next)) ++adc_next;
+    slot->handle = adc_next++; slot->line = c->line_id; *out = slot->handle;
+    return MINI_OK;
+}
+static mini_result_t adc_read(mini_adc_t h, mini_adc_sample_t *out)
+{
+    adc_state_t *s = adc_find(h);
+    if (!s) return MINI_ERR_BAD_HANDLE;
+    if (!out || out->struct_size < MINI_FIELD_END(mini_adc_sample_t, millivolts_valid)) return MINI_ERR_INVALID;
+    uint32_t raw = 0, mv = 0, valid = 0;
+    const minishell_services_port_t *p = minishell_services_port();
+    mini_result_t r = p->adc_read(p->ctx, s->line, &raw, &mv, &valid);
+    if (r != MINI_OK) return r;
+    if (raw > 4095u || valid > 1u) return MINI_ERR_IO;
+    out->raw = raw; out->millivolts = valid ? mv : 0; out->millivolts_valid = valid;
+    return MINI_OK;
+}
+static mini_result_t adc_close(mini_adc_t h)
+{
+    adc_state_t *s = adc_find(h);
+    if (!s) return MINI_ERR_BAD_HANDLE;
+    const minishell_services_port_t *p = minishell_services_port();
+    uint32_t line = s->line; s->handle = MINI_ADC_INVALID;
+    return p->adc_close(p->ctx, line);
+}
+static const mini_adc_api_t adc_api = { .struct_size = sizeof(adc_api),
+    .capabilities = MINI_ADC_CAP_READ, .open = adc_open, .read = adc_read, .close = adc_close };
+bool minishell_adc_service_available(void) { return adc_available; }
+const mini_adc_api_t *minishell_adc_service_api(void) { return &adc_api; }
+void minishell_adc_service_configure(void)
+{
+    const minishell_services_port_t *p = minishell_services_port();
+    memset(adc_states, 0, sizeof(adc_states));
+    adc_available = p->adc_open && p->adc_read && p->adc_close;
+}
+void minishell_adc_service_app_end(void)
+{
+    for (size_t i = 0; i < MINI_ADC_MAX_OPEN; ++i)
+        if (adc_states[i].handle) (void)adc_close(adc_states[i].handle);
 }

@@ -5,6 +5,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_rom_gpio.h"
+#include "esp_log.h"
 #include "soc/gpio_sig_map.h"
 
 static bool line_available_to_apps(uint32_t line_id)
@@ -136,6 +137,7 @@ static mini_result_t digital_close(void *ctx, minishell_backend_digital_t line)
 #define PWM_MODE LEDC_LOW_SPEED_MODE
 #define PWM_TIMER LEDC_TIMER_0
 #define PWM_CHANNEL LEDC_CHANNEL_0
+#include "adv_pwm_cleanup.h"
 static uint32_t pwm_gpio;
 static bool pwm_active;
 static mini_result_t adv_pwm_close(void *ctx)
@@ -143,15 +145,7 @@ static mini_result_t adv_pwm_close(void *ctx)
     (void)ctx;
     if (!pwm_active) return MINI_ERR_BAD_HANDLE;
     pwm_active = false;
-    esp_err_t stopped = ledc_stop(PWM_MODE, PWM_CHANNEL, 0);
-    esp_err_t level = gpio_set_level((gpio_num_t)pwm_gpio, 0);
-    esp_rom_gpio_connect_out_signal(pwm_gpio, SIG_GPIO_OUT_IDX, false, false);
-    esp_err_t direction = gpio_set_direction((gpio_num_t)pwm_gpio, GPIO_MODE_OUTPUT);
-    ledc_timer_config_t timer = {.speed_mode = PWM_MODE, .timer_num = PWM_TIMER,
-                                  .deconfigure = true};
-    esp_err_t released = ledc_timer_config(&timer);
-    return stopped == ESP_OK && level == ESP_OK && direction == ESP_OK && released == ESP_OK
-               ? MINI_OK : MINI_ERR_IO;
+    return adv_pwm_cleanup(pwm_gpio);
 }
 static mini_result_t adv_pwm_open(void *ctx, uint32_t line, uint32_t frequency,
                                   uint32_t bits, uint32_t *actual)

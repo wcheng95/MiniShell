@@ -426,6 +426,28 @@ typedef struct {
     mini_result_t (*close)(mini_pwm_t pwm);
 } mini_pwm_api_t;
 
+/* ADC returns a 12-bit raw sample and, when available, calibrated millivolts. */
+#define MINI_ADC_CAP_READ (1ull << 0)
+typedef uint32_t mini_adc_t;
+#define MINI_ADC_INVALID ((mini_adc_t)0u)
+typedef struct {
+    uint32_t struct_size;
+    uint32_t line_id;
+} mini_adc_config_t;
+typedef struct {
+    uint32_t struct_size;
+    uint32_t raw;
+    uint32_t millivolts;
+    uint32_t millivolts_valid;
+} mini_adc_sample_t;
+typedef struct {
+    uint32_t struct_size;
+    uint64_t capabilities;
+    mini_result_t (*open)(const mini_adc_config_t *config, mini_adc_t *out_adc);
+    mini_result_t (*read)(mini_adc_t adc, mini_adc_sample_t *out_sample);
+    mini_result_t (*close)(mini_adc_t adc);
+} mini_adc_api_t;
+
 #define MINI_SERIAL_CAP_READ   (1ull << 0)
 #define MINI_SERIAL_CAP_WRITE  (1ull << 1)
 
@@ -463,6 +485,7 @@ typedef struct {
     const mini_digital_io_api_t *digital_io;
     const mini_serial_api_t *serial;
     const mini_pwm_api_t *pwm; /* Optional tail; check struct_size. */
+    const mini_adc_api_t *adc; /* Optional tail; check struct_size. */
 } mini_api_t;
 
 MINI_IMPORT const mini_api_t *mini_api_get(void);

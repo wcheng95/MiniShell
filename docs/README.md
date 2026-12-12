@@ -45,6 +45,7 @@ Input
 Audio
 Digital I/O
 PWM (optional)
+ADC (optional)
 Serial/CDC (optional)
 ```
 
@@ -63,6 +64,7 @@ docs/api/input-api.md
 docs/api/audio-api.md
 docs/api/digital-io-api.md
 docs/api/pwm-api.md
+docs/api/adc-api.md
 docs/api/serial-api.md
 ```
 

@@ -65,6 +65,7 @@ static void configure_services_port(void)
     }
 
     adv_digital_io_configure(&s_services_port);
+    adv_adc_configure(&s_services_port);
 }
 
 int minishell_platform_init(void)

@@ -20,6 +20,7 @@ void adv_console_debug_write(const char *text);
 int adv_display_prepare(void);
 bool adv_display_ready(void);
 
+void adv_adc_configure(minishell_services_port_t *port);
 mini_result_t adv_battery_read(int *out_voltage_mv, int *out_percent);
 mini_result_t adv_enter_deep_sleep(void);
 void adv_display_console_write(const char *text);

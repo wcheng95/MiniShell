@@ -64,3 +64,9 @@ void minishell_pwm_service_configure(void);
 void minishell_pwm_service_app_end(void);
 bool minishell_pwm_line_is_open(uint32_t line);
 bool minishell_digital_line_is_open(uint32_t line);
+
+const mini_adc_api_t *minishell_adc_service_api(void);
+bool minishell_adc_service_available(void);
+void minishell_adc_service_configure(void);
+void minishell_adc_service_app_end(void);
+bool minishell_adc_line_is_open(uint32_t line);

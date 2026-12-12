@@ -62,6 +62,7 @@ static void refresh_api_table(void)
                            : NULL;
     s_api.serial = minishell_serial_service_available() ? minishell_serial_service_api() : NULL;
     s_api.pwm = minishell_pwm_service_available() ? minishell_pwm_service_api() : NULL;
+    s_api.adc = minishell_adc_service_available() ? minishell_adc_service_api() : NULL;
 }
 
 void minishell_services_configure(const minishell_services_port_t *port)
@@ -82,6 +83,7 @@ void minishell_services_configure(const minishell_services_port_t *port)
     minishell_audio_service_configure();
     minishell_digital_io_service_configure();
     minishell_pwm_service_configure();
+    minishell_adc_service_configure();
     minishell_serial_service_configure();
     refresh_api_table();
 }
@@ -98,6 +100,7 @@ void minishell_services_app_begin(void)
 void minishell_services_app_end(void)
 {
     minishell_serial_service_app_end();
+    minishell_adc_service_app_end();
     minishell_pwm_service_app_end();
     minishell_digital_io_service_app_end();
     minishell_audio_service_app_end();

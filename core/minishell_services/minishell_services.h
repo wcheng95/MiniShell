@@ -170,6 +170,11 @@ typedef struct {
                               uint32_t bits, uint32_t *actual);
     mini_result_t (*pwm_set_duty)(void *ctx, uint32_t duty);
     mini_result_t (*pwm_close)(void *ctx);
+    /* ADC provider handles are line IDs; close consumes the claim on all results. */
+    mini_result_t (*adc_open)(void *ctx, uint32_t line);
+    mini_result_t (*adc_read)(void *ctx, uint32_t line, uint32_t *raw,
+                              uint32_t *mv, uint32_t *mv_valid);
+    mini_result_t (*adc_close)(void *ctx, uint32_t line);
 } minishell_services_port_t;
 
 /* Configure the resident service layer. Safe to call again in host tests. */
