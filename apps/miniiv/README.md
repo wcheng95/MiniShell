@@ -33,3 +33,35 @@ passive 270 Ω / 100 µF / 100 Ω board. The duty guard does not provide hardwar
 overvoltage protection. ADC6 measures V1 and ADC5 measures VDUT; no unloaded
 PWM reference, ADC self-calibration, current calculation or host-side fitting is
 performed on the device. Hardware behavior remains to be validated.
+
+## Supervised forward-diode extension
+
+After HELLO, `EXTEND` enables codes through 4095 for this session and replies
+`MIV1 <id> OK 4095`. Use it only with the verified connected forward diode;
+do not use it for dry runs or calibration. The default ceiling remains 3584
+and is restored on every launch. Above 3584, each SET must increase duty by at
+most 32 codes and must be preceded by a successful, valid READ at the current
+settled duty. Each SET consumes that readback. STOP and QUIT remain available
+without a readback.
+
+Extended READ requires both calibrated mV values for every sample; an invalid
+calibration, overflow, any full-scale raw ADC sample, or a zero raw sample at
+duty 3584 or above returns `ERR adc_invalid`
+and shuts down. The device compares the 100-sample mean of each channel with
+2.9 V, and the mean V1-minus-VDUT with 0.79936 V. If either threshold or code
+4095 is reached, it requests duty zero **before** returning the original DATA
+for the sampled duty, then sends `MIV1 <same id> ERR limit`. The host must
+consume both lines; the app then closes its handles and returns to the shell.
+Do not send further sweep commands after terminal DATA. STOP and QUIT remain
+available throughout an active session. If requesting zero fails,
+the app immediately attempts PWM close and reports `ERR shutdown` after DATA
+when transport permits. Failed or excessive steps similarly request zero,
+report an error and clean up.
+
+The guard is not physical protection: it cannot guarantee safety with an open
+DUT, wrong wiring, ADC error or changes between readbacks. Supervise the sweep,
+verify the connected diode, polarity and actual ADC voltages, do not disconnect
+while energized, and discharge the capacitor before rewiring. The host must
+still stop at the first of code 4095, measured current 8 mA, or either voltage
+2.9 V using the measured 99.92 Ω sense resistor. No hardware accuracy or
+protection guarantee is implied.

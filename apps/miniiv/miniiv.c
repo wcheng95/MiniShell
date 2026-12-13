@@ -7,8 +7,13 @@
 #define INITIAL_US 60000000u
 #define LINE_CAP 96u
 #define SAMPLE_COUNT 100u
+#define DEFAULT_LIMIT 3584u
+#define EXTENDED_LIMIT 4095u
+#define EXTENDED_STEP 32u
+#define VOLTAGE_LIMIT_SUM 290000u
+#define DIFFERENTIAL_LIMIT_SUM 79936u
 
-typedef enum { CMD_BAD, CMD_HELLO, CMD_SET, CMD_READ, CMD_STOP, CMD_QUIT } command_kind_t;
+typedef enum { CMD_BAD, CMD_HELLO, CMD_SET, CMD_READ, CMD_STOP, CMD_QUIT, CMD_EXTEND } command_kind_t;
 typedef struct { uint32_t id, code; command_kind_t kind; } command_t;
 static int decimal(const char **p, uint32_t *value)
 {
@@ -27,8 +32,9 @@ static command_t parse_command(const char *s)
     else if (!strcmp(s,"READ")) c.kind=CMD_READ;
     else if (!strcmp(s,"STOP")) c.kind=CMD_STOP;
     else if (!strcmp(s,"QUIT")) c.kind=CMD_QUIT;
+    else if (!strcmp(s,"EXTEND")) c.kind=CMD_EXTEND;
     else if (s[0]=='S' && s[1]=='E' && s[2]=='T' && s[3]==' ') {
-        s+=4; if (decimal(&s,&c.code) && !*s && c.code<=3584u) c.kind=CMD_SET;
+        s+=4; if (decimal(&s,&c.code) && !*s) c.kind=CMD_SET;
     }
     return c;
 }
@@ -95,7 +101,7 @@ static mini_result_t wait_settle(const mini_api_t *api)
     return MINI_OK;
 }
 typedef struct { uint32_t raw[2], mv[2], valid[2]; } measurements_t;
-static mini_result_t measure(const mini_api_t *api, mini_adc_t a, mini_adc_t b, measurements_t *m)
+static mini_result_t measure(const mini_api_t *api, mini_adc_t a, mini_adc_t b, int strict, uint32_t duty, measurements_t *m)
 {
     *m=(measurements_t){.valid={1,1}}; mini_adc_t handles[2]={a,b};
     for (unsigned i=0;i<SAMPLE_COUNT;i++) {
@@ -104,7 +110,11 @@ static mini_result_t measure(const mini_api_t *api, mini_adc_t a, mini_adc_t b, 
         for (unsigned j=0;j<2;j++) {
             mini_adc_sample_t x={.struct_size=sizeof(x)};
             mini_result_t r=api->adc->read(handles[j],&x);
-            if (r!=MINI_OK || x.raw>4095u || x.millivolts_valid>1u) return MINI_ERR_IO;
+            if (r!=MINI_OK) return r;
+            if (x.raw>4095u || x.millivolts_valid>1u) return strict ? MINI_ERR_INVALID : MINI_ERR_IO;
+            if (strict && (x.raw==4095u || (duty>=DEFAULT_LIMIT && x.raw==0u) ||
+                           !x.millivolts_valid || x.millivolts>UINT32_MAX-m->mv[j]))
+                return MINI_ERR_INVALID;
             m->raw[j]+=x.raw;
             if (!x.millivolts_valid || x.millivolts>UINT32_MAX-m->mv[j]) m->valid[j]=0;
             else m->mv[j]+=x.millivolts;
@@ -204,7 +214,7 @@ int main(int argc, char **argv)
     if (stage!=MINI_OK) { reason="ADC5 open"; goto setup_failure; }
     diagnostic(api,"READY; awaiting HELLO (60 seconds), duty",0);
     {
-        char input[LINE_CAP]; uint32_t len=0; int cr_seen=0, discard=0, hello=0; uint64_t last=api->time_location->monotonic_us();
+        char input[LINE_CAP]; uint32_t len=0; int cr_seen=0, discard=0, hello=0, extended=0, readback=0; uint64_t last=api->time_location->monotonic_us();
         for (;;) {
             if (escaped(api)) { reason="local Esc"; result=4; break; }
             if (api->time_location->monotonic_us()-last >= (hello ? IDLE_US : INITIAL_US)) {
@@ -251,17 +261,45 @@ int main(int argc, char **argv)
             if (!hello && c.kind!=CMD_HELLO) continue;
             line_t out=reply(c.id,"OK ");
             if (c.kind==CMD_BAD) { failure_id=c.id; failure="command"; reason="invalid command"; result=4; break; }
-            if (c.kind==CMD_HELLO) { num(&out,1); hello=1; }
+            int shutdown_failed=0, terminal_read=0;
+            if (c.kind==CMD_HELLO) { num(&out,1); hello=1; readback=0; }
+            else if (c.kind==CMD_EXTEND) { extended=1; readback=0; num(&out,EXTENDED_LIMIT); }
             else if (c.kind==CMD_SET) {
+                if (c.code>(extended ? EXTENDED_LIMIT : DEFAULT_LIMIT)) {
+                    failure_id=c.id; failure="limit"; reason="duty limit"; result=4; break;
+                }
+                if (extended && (c.code>DEFAULT_LIMIT || duty>DEFAULT_LIMIT)) {
+                    if (c.code<=duty || c.code-duty>EXTENDED_STEP) {
+                        failure_id=c.id; failure="step"; reason="invalid extended step"; result=4; break;
+                    }
+                    if (!readback) { failure_id=c.id; failure="readback"; reason="readback required"; result=4; break; }
+                }
+                readback=0;
                 if (api->pwm->set_duty(pwm,c.code)!=MINI_OK || wait_settle(api)!=MINI_OK) {
                     failure_id=c.id; failure="set"; reason="SET failed or aborted"; result=4; break;
                 }
                 duty=c.code; num(&out,duty);
             } else if (c.kind==CMD_READ) {
-                measurements_t m; if (measure(api,adc6,adc5,&m)!=MINI_OK) {
-                    failure_id=c.id; failure="read"; reason="ADC read failed or aborted"; result=4; break;
+                measurements_t m; mini_result_t measured=measure(api,adc6,adc5,extended,duty,&m);
+                if (measured!=MINI_OK) {
+                    failure_id=c.id; failure=(extended && measured==MINI_ERR_INVALID) ? "adc_invalid" : "read";
+                    reason="ADC read failed or invalid"; result=4; break;
                 }
-                out=reply(c.id,"DATA "); num(&out,duty);
+                uint32_t sampled_duty=duty;
+                int reached=extended && (duty==EXTENDED_LIMIT ||
+                    m.mv[0]>=VOLTAGE_LIMIT_SUM || m.mv[1]>=VOLTAGE_LIMIT_SUM ||
+                    (m.mv[0]>=m.mv[1] && m.mv[0]-m.mv[1]>=DIFFERENTIAL_LIMIT_SUM));
+                if (reached) {
+                    stage=api->pwm->set_duty(pwm,0);
+                    shutdown_failed=stage!=MINI_OK;
+                    if (shutdown_failed) {
+                        diagnostic(api,"terminal PWM zero",stage);
+                        stage=api->pwm->close(pwm); diagnostic(api,"terminal PWM close",stage);
+                        pwm=MINI_PWM_INVALID;
+                    } else duty=0;
+                    terminal_read=1; readback=0;
+                } else if (extended) readback=1;
+                out=reply(c.id,"DATA "); num(&out,sampled_duty);
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.raw[j]); }
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.mv[j]); }
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.valid[j]); }
@@ -269,9 +307,19 @@ int main(int argc, char **argv)
                 if (api->pwm->set_duty(pwm,0)!=MINI_OK) {
                     failure_id=c.id; failure="stop"; reason="STOP failed"; result=4; break;
                 }
-                duty=0; num(&out,0);
+                duty=0; readback=0; num(&out,0);
             }
-            if (send_line(api,serial,&out)!=MINI_OK) { reason="serial write failure"; result=4; break; }
+            if (send_line(api,serial,&out)!=MINI_OK) {
+                if (shutdown_failed) { failure_id=c.id; failure="shutdown"; reason="terminal shutdown failed"; result=5; }
+                else { reason="serial write failure"; result=4; }
+                break;
+            }
+            if (shutdown_failed) { failure_id=c.id; failure="shutdown"; reason="terminal shutdown failed"; result=5; break; }
+            if (terminal_read) {
+                line_t limit=reply(c.id,"ERR limit");
+                if (send_line(api,serial,&limit)!=MINI_OK) { reason="serial write failure"; result=4; break; }
+                reason="terminal limit"; break;
+            }
             if (c.kind==CMD_QUIT) { reason="QUIT"; break; }
             last=api->time_location->monotonic_us();
         }
@@ -280,7 +328,13 @@ int main(int argc, char **argv)
 setup_failure:
     failure="setup"; result=3;
 cleanup:
-    if (pwm) { stage=api->pwm->set_duty(pwm,0); diagnostic(api,"cleanup PWM zero",stage); if(stage!=MINI_OK) result=5; }
+    if (pwm) {
+        stage=api->pwm->set_duty(pwm,0); diagnostic(api,"cleanup PWM zero",stage);
+        if(stage!=MINI_OK) {
+            result=5; stage=api->pwm->close(pwm); diagnostic(api,"cleanup PWM",stage);
+            pwm=MINI_PWM_INVALID;
+        }
+    }
     if (failure) { line_t err=reply(failure_id,"ERR "); word(&err,failure); (void)send_line(api,serial,&err); }
     if (adc5) { stage=api->adc->close(adc5); diagnostic(api,"cleanup ADC5",stage); if(stage!=MINI_OK) result=5; }
     if (adc6) { stage=api->adc->close(adc6); diagnostic(api,"cleanup ADC6",stage); if(stage!=MINI_OK) result=5; }

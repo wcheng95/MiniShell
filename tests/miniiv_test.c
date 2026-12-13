@@ -9,6 +9,9 @@ static const char *input;
 static char output[8192]; static uint32_t out_len;
 static uint32_t duty, samples[2], closed_adc, closed_pwm, closed_serial, writes, fail_read, cleanup_fails, opened_adc, nonzero_sets;
 static int write_timeouts, fail_second_adc, abort_after, fail_serial_open, fail_pwm_open, fail_adc6_open, fail_serial_read;
+static uint32_t raw_values[2], mv_values[2], valid_values[2];
+static int check_terminal_zero, check_limit_zero, fail_terminal_write;
+static uint32_t mixed_high_count;
 static uint64_t delay_input;
 static char diagnostics[8192]; static size_t diag_len;
 static uint64_t now_us, set_time;
@@ -18,17 +21,17 @@ static mini_result_t serial_open(const char *ep, mini_serial_t *s) { assert(!str
 static mini_result_t serial_read(mini_serial_t s, void *buf, uint32_t size, uint32_t *n, uint32_t t)
 { assert(s==1 && size==1 && t==25); if (fail_serial_read) { *n=0; return MINI_ERR_IO; } if (now_us<delay_input || !*input) { *n=0; now_us+=25000; return MINI_ERR_TIMEOUT; } *(char *)buf=*input++; *n=1; return MINI_OK; }
 static mini_result_t serial_write(mini_serial_t s, const void *buf, uint32_t size, uint32_t *n, uint32_t t)
-{ assert(s==1 && t==25); if (check_set_delay) { if (strstr((const char *)buf,"OK ")) assert(now_us-set_time>=500000u); check_set_delay=0; } ++writes; if (write_timeouts>0) { --write_timeouts; *n=0; now_us+=25000; return MINI_ERR_TIMEOUT; } *n=size>3 ? 3 : size; assert(out_len+*n<sizeof(output)); memcpy(output+out_len,buf,*n); out_len+=*n; output[out_len]=0; if (strstr(output,"ERR")) assert(duty==0); return MINI_OK; }
+{ assert(s==1 && t==25); if (fail_terminal_write && strstr((const char *)buf,"DATA ")) { *n=0; return MINI_ERR_IO; } if (check_set_delay) { if (strstr((const char *)buf,"OK ")) assert(now_us-set_time>=500000u); check_set_delay=0; } ++writes; if (write_timeouts>0) { --write_timeouts; *n=0; now_us+=25000; return MINI_ERR_TIMEOUT; } *n=size>3 ? 3 : size; assert(out_len+*n<sizeof(output)); memcpy(output+out_len,buf,*n); out_len+=*n; output[out_len]=0; if (strstr(output,"ERR")) assert(duty==0); if (check_terminal_zero && strstr(output,"DATA 4095")) assert(duty==0); if (check_limit_zero && strstr(output,"MIV1 4 DATA 3584")) assert(duty==0); return MINI_OK; }
 static mini_result_t serial_close(mini_serial_t s) { assert(s==1); ++closed_serial; return MINI_OK; }
 static mini_result_t pwm_open(const mini_pwm_config_t *c, mini_pwm_t *h, uint32_t *f)
 { assert(c->line_id==4 && c->frequency_hz==10000 && c->resolution_bits==12); if(fail_pwm_open) return MINI_ERR_IO; *h=2; *f=10000; duty=0; return MINI_OK; }
 static mini_result_t pwm_set(mini_pwm_t h, uint32_t d)
-{ assert(h==2 && d<=3584); duty=d; if (d) { ++nonzero_sets; set_time=now_us; check_set_delay=1; } if (cleanup_fails && opened_adc==2 && d==0) return MINI_ERR_IO; return MINI_OK; }
+{ assert(h==2 && d<=4095); duty=d; if (d) { ++nonzero_sets; set_time=now_us; check_set_delay=1; } if (cleanup_fails && opened_adc==2 && d==0) return MINI_ERR_IO; return MINI_OK; }
 static mini_result_t pwm_close(mini_pwm_t h) { assert(h==2); ++closed_pwm; return MINI_OK; }
 static mini_result_t adc_open(const mini_adc_config_t *c, mini_adc_t *h)
 { assert(c->line_id==5 || c->line_id==6); if ((fail_second_adc && c->line_id==5) || (fail_adc6_open && c->line_id==6)) return MINI_ERR_IO; ++opened_adc; *h=c->line_id; return MINI_OK; }
 static mini_result_t adc_read(mini_adc_t h, mini_adc_sample_t *s)
-{ assert(h==5 || h==6); if (fail_read) return MINI_ERR_IO; unsigned i=h==6?0:1; ++samples[i]; s->raw=i?123:456; s->millivolts=i?200:700; s->millivolts_valid=i?0:1; return MINI_OK; }
+{ assert(h==5 || h==6); if (fail_read) return MINI_ERR_IO; unsigned i=h==6?0:1; ++samples[i]; s->raw=raw_values[i]; s->millivolts=(i==0 && mixed_high_count && (samples[i]-1u)%100u<mixed_high_count) ? mv_values[i]+1u : mv_values[i]; s->millivolts_valid=valid_values[i]; return MINI_OK; }
 static mini_result_t adc_close(mini_adc_t h) { assert(h==5 || h==6); ++closed_adc; return MINI_OK; }
 static void console_write(const char *s) { size_t n=strlen(s); assert(diag_len+n<sizeof(diagnostics)); memcpy(diagnostics+diag_len,s,n+1); diag_len+=n; }
 static mini_result_t read_key(mini_key_event_t *ev, uint32_t timeout)
@@ -36,11 +39,11 @@ static mini_result_t read_key(mini_key_event_t *ev, uint32_t timeout)
 static uint64_t mono(void) { now_us+=1000; return now_us; }
 static mini_result_t sleep_ms(uint32_t ms) { now_us+=(uint64_t)ms*1000u; return MINI_OK; }
 static void reset(const char *text)
-{ input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=opened_adc=nonzero_sets=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; fail_serial_open=fail_pwm_open=fail_adc6_open=fail_serial_read=0; delay_input=0; diag_len=0; diagnostics[0]=0; }
+{ input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=opened_adc=nonzero_sets=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; fail_serial_open=fail_pwm_open=fail_adc6_open=fail_serial_read=0; delay_input=0; diag_len=0; diagnostics[0]=0; raw_values[0]=456; raw_values[1]=123; mv_values[0]=700; mv_values[1]=200; valid_values[0]=1; valid_values[1]=0; check_terminal_zero=check_limit_zero=fail_terminal_write=0; mixed_high_count=0; }
 int main(void)
 {
     command_t c=parse_command("42 SET 3584"); assert(c.id==42 && c.code==3584 && c.kind==CMD_SET);
-    assert(parse_command("42 SET 3585").kind==CMD_BAD);
+    assert(parse_command("42 SET 3585").kind==CMD_SET);
     assert(parse_command("4294967296 HELLO").id==0);
     assert(parse_command("123 READ x").kind==CMD_BAD && parse_command("123 READ x").id==123);
     assert(parse_command("1 SET -1").kind==CMD_BAD && parse_command("1 SET 1x").kind==CMD_BAD);
@@ -87,7 +90,7 @@ int main(void)
     assert(strstr(output,"MIV1 1 OK 1\n") && strstr(output,"MIV1 2 OK 2048\n"));
     assert(strstr(output,"MIV1 3 DATA 2048 45600 12300 70000 0 1 0\n"));
     assert(strstr(output,"MIV1 4 OK 0\n") && strstr(output,"MIV1 5 OK 0\n"));
-    reset("1 HELLO\n8 SET 3585\n"); assert(miniiv_main(0,NULL)==4 && duty==0 && strstr(output,"MIV1 8 ERR command\n") && closed_adc==2);
+    reset("1 HELLO\n8 SET 3585\n"); assert(miniiv_main(0,NULL)==4 && duty==0 && strstr(output,"MIV1 8 ERR limit\n") && closed_adc==2);
     reset(""); assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_serial==1);
     assert(now_us>=60000000u && strstr(diagnostics,"initial HELLO timeout"));
     reset("1 HELLO\n"); assert(miniiv_main(0,NULL)==4 && now_us>=5000000u && now_us<60000000u);
@@ -128,6 +131,71 @@ int main(void)
     reset(""); fail_adc6_open=1; assert(miniiv_main(0,NULL)==3 && strstr(diagnostics,"ADC6 open = -6"));
     reset(""); fail_second_adc=1; assert(miniiv_main(0,NULL)==3 && strstr(diagnostics,"ADC5 open = -6"));
     reset(""); fail_serial_read=1; assert(miniiv_main(0,NULL)==4 && strstr(diagnostics,"serial read failure = -6"));
+    /* EXTEND is accepted only after HELLO and every upper step needs a read. */
+    reset("1 EXTEND\n2 HELLO\n3 SET 3585\n");
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 3 ERR limit") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3616\n");
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 3 ERR step") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 SET 3616\n");
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 2 OK 4095") && strstr(output,"MIV1 4 ERR readback") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 HELLO\n6 SET 3616\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 6 ERR readback") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3617\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 5 ERR step") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n");
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 4 ERR adc_invalid") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n"); valid_values[0]=0; valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 4 ERR adc_invalid") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n"); valid_values[1]=1; raw_values[1]=4095;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 4 ERR adc_invalid") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n"); valid_values[1]=1; raw_values[0]=4095;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 4 ERR adc_invalid") && samples[1]==0 && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n"); valid_values[1]=1; raw_values[1]=0;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 4 ERR adc_invalid") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 READ\n7 SET 3584\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 7 ERR step") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 STOP\n7 QUIT\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 6 OK 0") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 QUIT\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 6 OK 0") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(diagnostics,"idle timeout") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 SET 3648\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 6 ERR readback") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 STOP\n6 QUIT\n"); valid_values[1]=1; mv_values[0]=2900; mv_values[1]=2200; check_limit_zero=1;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 4 DATA 3584 ") && strstr(output,"MIV1 4 ERR limit") && !strstr(output,"MIV1 5 OK 0") && duty==0 && closed_serial==1);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n");
+    valid_values[1]=1; mv_values[0]=2900; mv_values[1]=2200; cleanup_fails=1;
+    assert(miniiv_main(0,NULL)==5 && strstr(output,"MIV1 4 DATA 3584 ") &&
+           strstr(output,"MIV1 4 ERR shutdown") && closed_pwm==1 && closed_adc==2);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n");
+    valid_values[1]=1; mv_values[0]=2900; mv_values[1]=2200; cleanup_fails=1; fail_terminal_write=1;
+    assert(miniiv_main(0,NULL)==5 && strstr(output,"MIV1 4 ERR shutdown") && closed_pwm==1 && closed_adc==2);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n"); valid_values[1]=1; mv_values[0]=2500; mv_values[1]=2900;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 4 DATA 3584 ") && strstr(output,"MIV1 4 ERR limit") && !strstr(output,"MIV1 5 OK 3616") && duty==0 && closed_serial==1);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 READ\n7 QUIT\n"); valid_values[1]=1; mv_values[0]=999; mv_values[1]=200;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 5 OK 3616") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 QUIT\n"); valid_values[1]=1; mv_values[0]=1000; mv_values[1]=200;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 4 DATA 3584 ") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n6 READ\n7 QUIT\n");
+    valid_values[1]=1; mv_values[0]=999; mv_values[1]=200; mixed_high_count=35;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 5 OK 3616") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 3584\n4 READ\n5 SET 3616\n");
+    valid_values[1]=1; mv_values[0]=999; mv_values[1]=200; mixed_high_count=36;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 4 DATA 3584 ") &&
+           strstr(output,"MIV1 4 ERR limit") && !strstr(output,"MIV1 5 OK 3616") && duty==0 && closed_serial==1);
+    char sweep[2048]; size_t at=0; int id=1;
+    at+=(size_t)snprintf(sweep+at,sizeof(sweep)-at,"%d HELLO\n%d EXTEND\n%d SET 3584\n%d READ\n",id,id+1,id+2,id+3); id+=4;
+    for (unsigned code=3616;code<4095;code+=32) {
+        at+=(size_t)snprintf(sweep+at,sizeof(sweep)-at,"%d SET %u\n%d READ\n",id,code,id+1); id+=2;
+    }
+    (void)snprintf(sweep+at,sizeof(sweep)-at,"%d SET 4095\n%d READ\n%d STOP\n%d QUIT\n",id,id+1,id+2,id+3);
+    reset(sweep); valid_values[1]=1; check_terminal_zero=1;
+    assert(miniiv_main(0,NULL)==0 && strstr(output,"DATA 4095 ") && strstr(output,"ERR limit") && duty==0 && closed_adc==2 && closed_pwm==1);
+    reset("1 HELLO\n2 SET 4095\n");
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"ERR limit") && duty==0);
+    reset("1 HELLO\n2 EXTEND\n3 SET 4096\n"); valid_values[1]=1;
+    assert(miniiv_main(0,NULL)==4 && strstr(output,"ERR limit") && duty==0);
     api.struct_size=offsetof(mini_api_t,adc); reset(""); assert(miniiv_main(0,NULL)==2 && strstr(diagnostics,"required API availability = 0"));
     return 0;
 }

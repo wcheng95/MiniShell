@@ -1063,3 +1063,8 @@ add_executable(miniiv_resident_api_test tests/miniiv_resident_api_test.c ${MINIS
 target_include_directories(miniiv_resident_api_test PRIVATE include core/minishell_services)
 target_compile_options(miniiv_resident_api_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
 add_test(NAME miniiv_resident_api COMMAND miniiv_resident_api_test)
+
+add_executable(miniiv_sessions_test tests/miniiv_sessions_test.c ${MINISHELL_SERVICE_SOURCES})
+target_include_directories(miniiv_sessions_test PRIVATE include core/minishell_services)
+target_compile_options(miniiv_sessions_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
+add_test(NAME miniiv_sessions COMMAND miniiv_sessions_test)
