@@ -146,3 +146,47 @@ watchdog, GPIO4 low, exit and reopen. Capture `serial read failure` and its
 numeric result if it occurs; verify normal shell USB input after release. The
 actual cause of the reported early exit and the foreground USB RX path remain
 unconfirmed until this test; no hardware success is claimed.
+
+## API validation investigation (hardware follow-up)
+
+Status: BLOCKED on on-device field-level diagnostics. The reported output says
+all four service pointers are non-null, but does not identify the failed
+version, size, capability or callback condition. The current resident source
+initializes all of them consistently with the checks: Serial sets both READ and
+WRITE and all four callbacks; PWM and ADC expose their output/read bits and
+callbacks; Time sets `monotonic_us` and `sleep_ms`. A host integration test
+using the real resident `minishell_services_configure()` and service tables
+passes `has_services()` with the ADV-equivalent provider callbacks. This does
+not prove which firmware or values are present on the ADV, and does not justify
+removing a required check.
+
+The new external ELF reports the actual and required API version, table sizes,
+capability masks (high/low hexadecimal words), each required callback and each
+individual pass/fail. Optional table fields are only dereferenced when their
+containing `struct_size` covers them. All prior validations remain enforced.
+Xtensa compilation of the checked-in public headers gives version 3; top-level
+size/required 56/56; Serial 32/32; PWM 32/28; ADC 32/28; and Time 56/24.
+The expected required low capability masks are Serial 0x00000003, PWM
+0x00000001, ADC 0x00000001, and Time 0. All twelve required callback checks
+should report 1. Time's actual optional capability mask varies by platform
+readiness and is not used as a requirement. These are build/source expectations,
+not a claim about the device's reported actual values.
+
+No failing condition has yet been identified and no product fix is claimed.
+The present change is diagnostics and tests only; the new ELF can be installed
+without reflashing resident firmware, assuming the resident already contains
+T103. Whether the eventual correction needs resident firmware or only the ELF
+cannot be determined before the actual field values are available. Capture the
+complete diagnostic output on ADV and identify the lines ending in `= 0`, along
+with the actual/required sizes, version and capability masks.
+
+Verification: `cmake -S . -B build-linux && cmake --build build-linux -j4`
+passed. `ctest --test-dir build-linux --output-on-failure` passed 138/139;
+the sole failure was the previously reproduced `linux_serial_unit` PTY timeout
+assertion at `tests/linux_serial_test.c:67`. After the final callback test
+extension, `ctest --test-dir build-linux -R
+'^(miniiv|miniiv_resident_api|adv_usb_serial_read)$' --output-on-failure`
+passed 3/3. The ELF build using `idf.py -C platform/adv/elf_apps/miniiv elf`
+passed; `python3 tests/minicw_elf_inspect.py
+platform/adv/elf_apps/miniiv/build/miniiv.app.elf` passed with sole import
+`mini_api_get` and valid loader alignment. No hardware result is claimed.

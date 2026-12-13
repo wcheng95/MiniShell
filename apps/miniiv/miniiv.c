@@ -51,6 +51,20 @@ static void diagnostic(const mini_api_t *api, const char *stage, int32_t result)
     else if (api->system && api->system->struct_size>=FIELD_END(mini_system_api_t,write) && api->system->write)
         api->system->write(line.text);
 }
+static void diagnostic_hex32(const mini_api_t *api, const char *stage, uint32_t value)
+{
+    static const char hex[]="0123456789abcdef";
+    if (!api || api->struct_size<FIELD_END(mini_api_t,console)) return;
+    line_t line={{0},0}; word(&line,"miniiv: "); word(&line,stage); word(&line," = 0x");
+    for (int shift=28; shift>=0; shift-=4) {
+        char digit[2]={hex[(value>>(unsigned)shift)&15u],0}; word(&line,digit);
+    }
+    word(&line,"\n"); line.text[line.len]=0;
+    if (api->console && api->console->struct_size>=FIELD_END(mini_console_api_t,write) && api->console->write)
+        api->console->write(line.text);
+    else if (api->system && api->system->struct_size>=FIELD_END(mini_system_api_t,write) && api->system->write)
+        api->system->write(line.text);
+}
 static mini_result_t send_line(const mini_api_t *api, mini_serial_t serial, line_t *line)
 {
     word(line,"\n"); uint32_t pos=0; uint64_t start=api->time_location->monotonic_us();
@@ -100,19 +114,66 @@ static mini_result_t measure(const mini_api_t *api, mini_adc_t a, mini_adc_t b, 
     for (unsigned j=0;j<2;j++) if (!m->valid[j]) m->mv[j]=0;
     return MINI_OK;
 }
+/* Check and report each field independently; never dereference an optional tail
+ * until the containing structure says the field exists. */
 static int has_services(const mini_api_t *a)
 {
-    return a && a->api_version==MINISHELL_API_VERSION && a->struct_size>=FIELD_END(mini_api_t,adc) &&
-        a->serial && a->serial->struct_size>=FIELD_END(mini_serial_api_t,close) &&
-        (a->serial->capabilities&(MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE))==(MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE) &&
-        a->serial->open && a->serial->read && a->serial->write && a->serial->close &&
-        a->pwm && a->pwm->struct_size>=FIELD_END(mini_pwm_api_t,close) &&
-        (a->pwm->capabilities&MINI_PWM_CAP_OUTPUT) && a->pwm->open && a->pwm->set_duty && a->pwm->close &&
-        a->adc && a->adc->struct_size>=FIELD_END(mini_adc_api_t,close) &&
-        (a->adc->capabilities&MINI_ADC_CAP_READ) && a->adc->open && a->adc->read && a->adc->close &&
-        a->time_location && a->time_location->struct_size>=FIELD_END(mini_time_location_api_t,sleep_ms) &&
-        a->time_location->monotonic_us && a->time_location->sleep_ms;
+    if (!a) return 0;
+    int ok=1;
+#define CHECK(label, expr) do { int pass=(expr) ? 1 : 0; diagnostic(a,label,pass); if (!pass) ok=0; } while (0)
+#define FIELD_OK(ptr, type, field) ((ptr) && (ptr)->struct_size>=FIELD_END(type,field))
+    diagnostic(a,"API version actual",(int32_t)a->api_version);
+    diagnostic(a,"API version required",(int32_t)MINISHELL_API_VERSION);
+    diagnostic(a,"API size actual",(int32_t)a->struct_size);
+    diagnostic(a,"API size required",(int32_t)FIELD_END(mini_api_t,adc));
+    CHECK("API version valid",a->api_version==MINISHELL_API_VERSION);
+    CHECK("API size valid",a->struct_size>=FIELD_END(mini_api_t,adc));
+    const mini_serial_api_t *serial=FIELD_OK(a,mini_api_t,serial) ? a->serial : NULL;
+    const mini_pwm_api_t *pwm=FIELD_OK(a,mini_api_t,pwm) ? a->pwm : NULL;
+    const mini_adc_api_t *adc=FIELD_OK(a,mini_api_t,adc) ? a->adc : NULL;
+    const mini_time_location_api_t *time=FIELD_OK(a,mini_api_t,time_location) ? a->time_location : NULL;
+    CHECK("Serial present",serial);
+    CHECK("PWM present",pwm);
+    CHECK("ADC present",adc);
+    CHECK("Time present",time);
+#define REPORT_SIZE(label, ptr, type, last) do {     diagnostic(a,label " size actual",(ptr) ? (int32_t)(ptr)->struct_size : -1);     diagnostic(a,label " size required",(int32_t)FIELD_END(type,last));     CHECK(label " size valid", FIELD_OK(ptr,type,last)); } while (0)
+    REPORT_SIZE("Serial",serial,mini_serial_api_t,close);
+    REPORT_SIZE("PWM",pwm,mini_pwm_api_t,close);
+    REPORT_SIZE("ADC",adc,mini_adc_api_t,close);
+    REPORT_SIZE("Time",time,mini_time_location_api_t,sleep_ms);
+    uint64_t serial_caps=FIELD_OK(serial,mini_serial_api_t,capabilities) ? serial->capabilities : 0u;
+    uint64_t pwm_caps=FIELD_OK(pwm,mini_pwm_api_t,capabilities) ? pwm->capabilities : 0u;
+    uint64_t adc_caps=FIELD_OK(adc,mini_adc_api_t,capabilities) ? adc->capabilities : 0u;
+    uint64_t time_caps=FIELD_OK(time,mini_time_location_api_t,capabilities) ? time->capabilities : 0u;
+#define REPORT_CAPS(label, caps, required) do {     diagnostic_hex32(a,label " caps low",(uint32_t)(caps));     diagnostic_hex32(a,label " caps high",(uint32_t)((caps)>>32));     diagnostic_hex32(a,label " caps required low",(uint32_t)(required));     diagnostic_hex32(a,label " caps required high",(uint32_t)((required)>>32)); } while (0)
+    REPORT_CAPS("Serial",serial_caps,MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE);
+    REPORT_CAPS("PWM",pwm_caps,MINI_PWM_CAP_OUTPUT);
+    REPORT_CAPS("ADC",adc_caps,MINI_ADC_CAP_READ);
+    REPORT_CAPS("Time",time_caps,0ull);
+    CHECK("Serial caps valid",(serial_caps&(MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE))==(MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE));
+    CHECK("PWM caps valid",(pwm_caps&MINI_PWM_CAP_OUTPUT)!=0);
+    CHECK("ADC caps valid",(adc_caps&MINI_ADC_CAP_READ)!=0);
+#define CALLBACK(label,ptr,type,field) CHECK(label " " #field,FIELD_OK(ptr,type,field) && (ptr)->field!=NULL)
+    CALLBACK("Serial",serial,mini_serial_api_t,open);
+    CALLBACK("Serial",serial,mini_serial_api_t,read);
+    CALLBACK("Serial",serial,mini_serial_api_t,write);
+    CALLBACK("Serial",serial,mini_serial_api_t,close);
+    CALLBACK("PWM",pwm,mini_pwm_api_t,open);
+    CALLBACK("PWM",pwm,mini_pwm_api_t,set_duty);
+    CALLBACK("PWM",pwm,mini_pwm_api_t,close);
+    CALLBACK("ADC",adc,mini_adc_api_t,open);
+    CALLBACK("ADC",adc,mini_adc_api_t,read);
+    CALLBACK("ADC",adc,mini_adc_api_t,close);
+    CALLBACK("Time",time,mini_time_location_api_t,monotonic_us);
+    CALLBACK("Time",time,mini_time_location_api_t,sleep_ms);
+#undef CALLBACK
+#undef REPORT_CAPS
+#undef REPORT_SIZE
+#undef FIELD_OK
+#undef CHECK
+    return ok;
 }
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv; const mini_api_t *api=mini_api_get();

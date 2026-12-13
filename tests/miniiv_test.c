@@ -52,6 +52,35 @@ int main(void)
     mini_key_input_api_t key={.struct_size=sizeof(key),.read=read_key};
     mini_input_api_t in={.struct_size=sizeof(in),.capabilities=MINI_INPUT_CAP_KEY,.key=&key};
     api=(mini_api_t){.api_version=MINISHELL_API_VERSION,.struct_size=sizeof(api),.serial=&serial,.pwm=&pwm,.adc=&adc,.time_location=&time,.input=&in,.console=&console};
+    reset(""); assert(has_services(&api));
+    assert(strstr(diagnostics,"API version actual = 3") && strstr(diagnostics,"Serial size required") &&
+           strstr(diagnostics,"Serial caps low = 0x00000003") && strstr(diagnostics,"ADC read = 1"));
+    api.api_version=4; reset(""); assert(!has_services(&api) && strstr(diagnostics,"API version valid = 0")); api.api_version=MINISHELL_API_VERSION;
+    api.struct_size=offsetof(mini_api_t,adc); reset(""); assert(!has_services(&api) && strstr(diagnostics,"API size valid = 0")); api.struct_size=sizeof(api);
+    serial.struct_size=offsetof(mini_serial_api_t,close); reset(""); assert(!has_services(&api) && strstr(diagnostics,"Serial size valid = 0") && strstr(diagnostics,"Serial close = 0")); serial.struct_size=sizeof(serial);
+    serial.capabilities=MINI_SERIAL_CAP_READ; reset(""); assert(!has_services(&api) && strstr(diagnostics,"Serial caps valid = 0")); serial.capabilities=MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE;
+    serial.read=NULL; reset(""); assert(!has_services(&api) && strstr(diagnostics,"Serial read = 0")); serial.read=serial_read;
+    pwm.struct_size=offsetof(mini_pwm_api_t,close); reset(""); assert(!has_services(&api) && strstr(diagnostics,"PWM size valid = 0")); pwm.struct_size=sizeof(pwm);
+    pwm.capabilities=0; reset(""); assert(!has_services(&api) && strstr(diagnostics,"PWM caps valid = 0")); pwm.capabilities=MINI_PWM_CAP_OUTPUT;
+    pwm.set_duty=NULL; reset(""); assert(!has_services(&api) && strstr(diagnostics,"PWM set_duty = 0")); pwm.set_duty=pwm_set;
+    adc.struct_size=offsetof(mini_adc_api_t,close); reset(""); assert(!has_services(&api) && strstr(diagnostics,"ADC size valid = 0")); adc.struct_size=sizeof(adc);
+    adc.capabilities=0; reset(""); assert(!has_services(&api) && strstr(diagnostics,"ADC caps valid = 0")); adc.capabilities=MINI_ADC_CAP_READ;
+    adc.read=NULL; reset(""); assert(!has_services(&api) && strstr(diagnostics,"ADC read = 0")); adc.read=adc_read;
+    time.struct_size=offsetof(mini_time_location_api_t,sleep_ms); reset(""); assert(!has_services(&api) && strstr(diagnostics,"Time size valid = 0")); time.struct_size=sizeof(time);
+    time.sleep_ms=NULL; reset(""); assert(!has_services(&api) && strstr(diagnostics,"Time sleep_ms = 0")); time.sleep_ms=sleep_ms;
+#define CHECK_MISSING(table,field,restore,label) do { \
+    (table).field=NULL; reset(""); assert(!has_services(&api) && strstr(diagnostics,label " = 0")); \
+    (table).field=(restore); \
+} while (0)
+    CHECK_MISSING(serial,open,serial_open,"Serial open");
+    CHECK_MISSING(serial,write,serial_write,"Serial write");
+    CHECK_MISSING(serial,close,serial_close,"Serial close");
+    CHECK_MISSING(pwm,open,pwm_open,"PWM open");
+    CHECK_MISSING(pwm,close,pwm_close,"PWM close");
+    CHECK_MISSING(adc,open,adc_open,"ADC open");
+    CHECK_MISSING(adc,close,adc_close,"ADC close");
+    CHECK_MISSING(time,monotonic_us,mono,"Time monotonic_us");
+#undef CHECK_MISSING
     reset("\n1 HELLO\r\n2 SET 2048\n3 READ\n4 STOP\n5 QUIT\n");
     write_timeouts=2; assert(miniiv_main(0,NULL)==0 && duty==0 && closed_adc==2 && closed_pwm==1 && closed_serial==1);
     assert(samples[0]==100 && samples[1]==100 && writes>5);

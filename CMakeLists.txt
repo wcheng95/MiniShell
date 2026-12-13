@@ -1058,3 +1058,8 @@ add_executable(adv_usb_serial_read_test tests/adv_usb_serial_read_test.c)
 target_include_directories(adv_usb_serial_read_test PRIVATE include)
 target_compile_options(adv_usb_serial_read_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
 add_test(NAME adv_usb_serial_read COMMAND adv_usb_serial_read_test)
+
+add_executable(miniiv_resident_api_test tests/miniiv_resident_api_test.c ${MINISHELL_SERVICE_SOURCES})
+target_include_directories(miniiv_resident_api_test PRIVATE include core/minishell_services)
+target_compile_options(miniiv_resident_api_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
+add_test(NAME miniiv_resident_api COMMAND miniiv_resident_api_test)
