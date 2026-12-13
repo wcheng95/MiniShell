@@ -7,7 +7,7 @@
 static mini_api_t api;
 static const char *input;
 static char output[8192]; static uint32_t out_len;
-static uint32_t duty, samples[2], closed_adc, closed_pwm, closed_serial, writes, fail_read, cleanup_fails, opened_adc;
+static uint32_t duty, samples[2], closed_adc, closed_pwm, closed_serial, writes, fail_read, cleanup_fails, opened_adc, nonzero_sets;
 static int write_timeouts, fail_second_adc, abort_after, fail_serial_open, fail_pwm_open, fail_adc6_open, fail_serial_read;
 static uint64_t delay_input;
 static char diagnostics[8192]; static size_t diag_len;
@@ -23,7 +23,7 @@ static mini_result_t serial_close(mini_serial_t s) { assert(s==1); ++closed_seri
 static mini_result_t pwm_open(const mini_pwm_config_t *c, mini_pwm_t *h, uint32_t *f)
 { assert(c->line_id==4 && c->frequency_hz==10000 && c->resolution_bits==12); if(fail_pwm_open) return MINI_ERR_IO; *h=2; *f=10000; duty=0; return MINI_OK; }
 static mini_result_t pwm_set(mini_pwm_t h, uint32_t d)
-{ assert(h==2 && d<=3584); duty=d; if (d) { set_time=now_us; check_set_delay=1; } if (cleanup_fails && opened_adc==2 && d==0) return MINI_ERR_IO; return MINI_OK; }
+{ assert(h==2 && d<=3584); duty=d; if (d) { ++nonzero_sets; set_time=now_us; check_set_delay=1; } if (cleanup_fails && opened_adc==2 && d==0) return MINI_ERR_IO; return MINI_OK; }
 static mini_result_t pwm_close(mini_pwm_t h) { assert(h==2); ++closed_pwm; return MINI_OK; }
 static mini_result_t adc_open(const mini_adc_config_t *c, mini_adc_t *h)
 { assert(c->line_id==5 || c->line_id==6); if ((fail_second_adc && c->line_id==5) || (fail_adc6_open && c->line_id==6)) return MINI_ERR_IO; ++opened_adc; *h=c->line_id; return MINI_OK; }
@@ -36,7 +36,7 @@ static mini_result_t read_key(mini_key_event_t *ev, uint32_t timeout)
 static uint64_t mono(void) { now_us+=1000; return now_us; }
 static mini_result_t sleep_ms(uint32_t ms) { now_us+=(uint64_t)ms*1000u; return MINI_OK; }
 static void reset(const char *text)
-{ input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=opened_adc=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; fail_serial_open=fail_pwm_open=fail_adc6_open=fail_serial_read=0; delay_input=0; diag_len=0; diagnostics[0]=0; }
+{ input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=opened_adc=nonzero_sets=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; fail_serial_open=fail_pwm_open=fail_adc6_open=fail_serial_read=0; delay_input=0; diag_len=0; diagnostics[0]=0; }
 int main(void)
 {
     command_t c=parse_command("42 SET 3584"); assert(c.id==42 && c.code==3584 && c.kind==CMD_SET);
@@ -87,20 +87,36 @@ int main(void)
     assert(strstr(output,"MIV1 1 OK 1\n") && strstr(output,"MIV1 2 OK 2048\n"));
     assert(strstr(output,"MIV1 3 DATA 2048 45600 12300 70000 0 1 0\n"));
     assert(strstr(output,"MIV1 4 OK 0\n") && strstr(output,"MIV1 5 OK 0\n"));
-    reset("8 SET 3585\n"); assert(miniiv_main(0,NULL)==4 && duty==0 && strstr(output,"MIV1 8 ERR command\n") && closed_adc==2);
+    reset("1 HELLO\n8 SET 3585\n"); assert(miniiv_main(0,NULL)==4 && duty==0 && strstr(output,"MIV1 8 ERR command\n") && closed_adc==2);
     reset(""); assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_serial==1);
     assert(now_us>=60000000u && strstr(diagnostics,"initial HELLO timeout"));
     reset("1 HELLO\n"); assert(miniiv_main(0,NULL)==4 && now_us>=5000000u && now_us<60000000u);
     assert(strstr(diagnostics,"idle timeout"));
     reset("1 HELLO\n2 QUIT\n"); delay_input=10000000u;
     assert(miniiv_main(0,NULL)==0 && strstr(output,"MIV1 1 OK 1"));
-    reset("1 SET 100\n2 HELLO\n3 QUIT\n"); assert(miniiv_main(0,NULL)==0 && duty==0 && strstr(output,"ERR hello_required"));
+    reset("1 SET 100\n2 HELLO\n3 QUIT\n"); assert(miniiv_main(0,NULL)==0 && duty==0 && nonzero_sets==0);
+    assert(!strstr(output,"MIV1 1") && strstr(output,"MIV1 2 OK 1"));
     assert(strstr(diagnostics,"required API availability = 1") && strstr(diagnostics,"READY") && strstr(diagnostics,"cleanup USB Serial = 0"));
+    char residual[512];
+    strcpy(residual,"\n\r\nnoise from shell\n\033[2K\nmalformed\rX\n");
+    size_t residual_len=strlen(residual); memset(residual+residual_len,'Z',120); residual_len+=120;
+    strcpy(residual+residual_len,"\n1 HELLO\n2 SET 512\n3 QUIT\n");
+    reset(residual); assert(miniiv_main(0,NULL)==0 && nonzero_sets==1 && duty==0);
+    assert(strstr(output,"MIV1 1 OK 1") && strstr(output,"MIV1 2 OK 512") && !strstr(output,"ERR"));
+    reset("1 HELLO\n\n"); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 0 ERR command"));
+    static char flood[65016];
+    for (size_t i=0;i<65000;i++) flood[i]=(i%5u==4u)?'\n':'x';
+    strcpy(flood+65000,"1 HELLO\n");
+    reset(flood); assert(miniiv_main(0,NULL)==4 && now_us>=60000000u && now_us<60100000u);
+    assert(nonzero_sets==0 && !strstr(output,"MIV1") && strstr(diagnostics,"initial HELLO timeout"));
+    for (size_t i=0;i<65000;i++) flood[i]="1 SET 123\n"[i%10u];
+    reset(flood); assert(miniiv_main(0,NULL)==4 && now_us>=60000000u && now_us<60100000u);
+    assert(nonzero_sets==0 && !strstr(output,"MIV1") && strstr(diagnostics,"initial HELLO timeout"));
     reset("1 HELLO\n10 SET 123\n9 READ\n"); fail_read=1; assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 9 ERR read\n") && duty==0);
-    char long_line[128]; memset(long_line,'A',sizeof(long_line));
-    memcpy(long_line,"12 ",3); long_line[sizeof(long_line)-1]=0;
+    char long_line[140]; memset(long_line,'A',sizeof(long_line));
+    memcpy(long_line,"1 HELLO\n12 ",11); long_line[sizeof(long_line)-1]=0;
     reset(long_line); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 12 ERR line\n"));
-    reset("7 HE\rLLO\n"); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 7 ERR line\n"));
+    reset("1 HELLO\n7 HE\rLLO\n"); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 7 ERR line\n"));
     reset(""); fail_second_adc=1; assert(miniiv_main(0,NULL)==3 && closed_adc==1 && closed_pwm==1 && closed_serial==1 && strstr(output,"MIV1 0 ERR setup\n"));
     reset("1 HELLO\n2 SET 100\n"); write_timeouts=1000;
     assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_pwm==1);

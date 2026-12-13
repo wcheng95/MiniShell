@@ -18,8 +18,10 @@ SET accepts 0–3584 and waits at least 500 ms; READ takes 100 paired readings
 of GPIO6 and GPIO5. Raw and millivolt fields are sums, not averages. An invalid
 millivolt flag means the corresponding sum is zero and must not be interpreted
 as a calibrated measurement. Failures return `MIV1 <id> ERR <reason>` when
-possible, set duty zero, close resources, and return to the shell. The first command must be HELLO; the app waits up to 60 seconds for it with
-PWM held at zero. After HELLO, five seconds without a complete command or
+possible, set duty zero, close resources, and return to the shell. The first accepted command must be HELLO; the app waits up to 60 seconds for it with
+PWM held at zero. Blank, malformed and other non-HELLO input lines are ignored
+during that wait and do not extend the deadline. Malformed bytes are discarded
+through the next newline, so send HELLO as a fresh line. After HELLO, five seconds without a complete command or
 local Esc ends the session. Initialization, read failures, exit reasons and
 cleanup results are printed as `miniiv:` diagnostics; hosts should ignore
 those lines. The USB driver

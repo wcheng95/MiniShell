@@ -244,3 +244,43 @@ existing diagnostic `miniiv.elf`. Confirm capability 3, successful USB
 HELLO/SET/READ/STOP/QUIT, idle timeout/reopen and GPIO low. Also verify QMX
 serial, FT8 audio and USB MSC/WebFS handoff after release. No hardware success
 is claimed.
+
+## Pre-HELLO residual USB input follow-up
+
+Architect reports an earlier successful host-driven HELLO and dual ADC session,
+followed by a later launch returning `MIV1 0 ERR command` before HELLO. The
+resident shell consumes its launch command through the first line terminator;
+USB VFS/driver bytes arriving after it can remain queued for the foreground
+app. The previous app discarded only one initial LF, then treated an empty or
+malformed line as fatal. The actual residual bytes from the reported run were
+not captured, so the source analysis identifies a plausible handoff path rather
+than proof of their precise contents.
+
+The external app now discards blank, malformed, overlong and other non-HELLO
+lines until a valid HELLO. Invalid bytes are discarded through the next newline,
+so HELLO must start a fresh line. Pre-HELLO input cannot set PWM, produce
+protocol errors, or reset the absolute 60-second initial deadline; the deadline
+is also checked after a read before accepting its byte. Once HELLO is accepted,
+existing strict parsing, error replies, cleanup and the five-second watchdog
+remain. `apps/miniiv/miniiv.c`, its README and `tests/miniiv_test.c` changed;
+no resident, ADC or PWM code changed.
+
+`cmake --build build-linux -j4` passed. The full `ctest --test-dir build-linux
+--output-on-failure` run passed 138/139; only the previously documented Linux
+serial PTY timeout assertion at `tests/linux_serial_test.c:67` failed. After the
+final regression extension, `ctest --test-dir build-linux -R
+'^(miniiv|miniiv_resident_api|adv_usb_serial_read)$' --output-on-failure`
+passed 3/3. Coverage includes multiple blank lines, control characters,
+malformed CR, oversized input, a valid HELLO after residual lines, strict
+post-HELLO malformed input, and sustained malformed/SET input until the initial
+deadline without any nonzero PWM request. `source
+/home/wei/projects/esp-idf/export.sh && idf.py -C
+platform/adv/elf_apps/miniiv elf` passed; `python3
+ tests/minicw_elf_inspect.py platform/adv/elf_apps/miniiv/build/miniiv.app.elf`
+passed with only `mini_api_get` imported. The built ELF SHA-256 is
+`0ef6fe5c1bf56bc9f1251bfab3f37c0a3423e725b3b462dae0d0cc8f6cb8b746`.
+
+Only the external ELF needs updating; no resident reflash is needed for this
+change. On ADV, retest repeated shell launches with host HELLO on a fresh line,
+confirm GPIO4 stays low before HELLO, then confirm strict errors, timeout,
+cleanup and dual-ADC operation after HELLO. No new hardware result is claimed.

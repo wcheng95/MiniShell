@@ -204,7 +204,7 @@ int main(int argc, char **argv)
     if (stage!=MINI_OK) { reason="ADC5 open"; goto setup_failure; }
     diagnostic(api,"READY; awaiting HELLO (60 seconds), duty",0);
     {
-        char input[LINE_CAP]; uint32_t len=0; int initial_lf=1, cr_seen=0, hello=0; uint64_t last=api->time_location->monotonic_us();
+        char input[LINE_CAP]; uint32_t len=0; int cr_seen=0, discard=0, hello=0; uint64_t last=api->time_location->monotonic_us();
         for (;;) {
             if (escaped(api)) { reason="local Esc"; result=4; break; }
             if (api->time_location->monotonic_us()-last >= (hello ? IDLE_US : INITIAL_US)) {
@@ -217,29 +217,40 @@ int main(int argc, char **argv)
                 diagnostic(api,"serial read failure",r); diagnostic(api,"serial read count",(int32_t)n);
                 reason="serial read failure"; result=4; break;
             }
+            /* A completed shell command can leave additional bytes in the shared
+             * RX stream. Discard complete invalid lines until HELLO, without
+             * moving the initial deadline or allowing any PWM command. */
+            if (!hello && api->time_location->monotonic_us()-last>=INITIAL_US) {
+                reason="initial HELLO timeout"; diagnostic(api,reason,MINI_ERR_TIMEOUT); result=4; break;
+            }
+            if (discard) {
+                if (ch=='\n') { discard=0; len=0; cr_seen=0; }
+                continue;
+            }
             if (ch=='\r') {
-                if (cr_seen) { input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break; }
+                if (cr_seen) {
+                    if (!hello) { discard=1; continue; }
+                    input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break;
+                }
                 cr_seen=1; continue;
             }
-            if (cr_seen && ch!='\n') { input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break; }
+            if (cr_seen && ch!='\n') {
+                if (!hello) { discard=1; continue; }
+                input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break;
+            }
             cr_seen=0;
-            if (initial_lf && ch=='\n') { initial_lf=0; continue; }
-            initial_lf=0;
             if (ch!='\n') {
                 if (len+1u>=sizeof(input) || (unsigned char)ch<32u || (unsigned char)ch>126u) {
+                    if (!hello) { discard=1; continue; }
                     input[len]=0; command_t partial=parse_command(input);
                     failure_id=partial.id; failure="line"; reason="invalid input line"; result=4; break;
                 }
                 input[len++]=ch; continue;
             }
             input[len]=0; len=0; command_t c=parse_command(input);
+            if (!hello && c.kind!=CMD_HELLO) continue;
             line_t out=reply(c.id,"OK ");
             if (c.kind==CMD_BAD) { failure_id=c.id; failure="command"; reason="invalid command"; result=4; break; }
-            if (!hello && c.kind!=CMD_HELLO) {
-                out=reply(c.id,"ERR hello_required");
-                if (send_line(api,serial,&out)!=MINI_OK) { reason="serial write failure"; result=4; break; }
-                continue;
-            }
             if (c.kind==CMD_HELLO) { num(&out,1); hello=1; }
             else if (c.kind==CMD_SET) {
                 if (api->pwm->set_duty(pwm,c.code)!=MINI_OK || wait_settle(api)!=MINI_OK) {
