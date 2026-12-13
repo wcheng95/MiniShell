@@ -1048,3 +1048,8 @@ add_executable(pwm_cal_test tests/pwm_cal_test.c apps/pwm/pwm_cal.c)
 target_include_directories(pwm_cal_test PRIVATE apps/pwm)
 target_compile_options(pwm_cal_test PRIVATE -Wall -Wextra -Werror)
 add_test(NAME pwm_cal COMMAND pwm_cal_test)
+
+add_executable(miniiv_test tests/miniiv_test.c)
+target_include_directories(miniiv_test PRIVATE include)
+target_compile_options(miniiv_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
+add_test(NAME miniiv COMMAND miniiv_test)

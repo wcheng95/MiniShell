@@ -54,7 +54,8 @@ assert 'FT8_DEFAULT_FREQ_OSR=1' in controller_property
 assert 'FT8_DECODE_DIAGNOSTICS=1' in controller_property
 assert "adv_console_resume_after_usb" not in provider
 ordered(console.split("int adv_console_suspend_for_usb(void)", 1)[1],
-        "if (s_host_console.suspended) return -1;", "usb_serial_jtag_driver_uninstall()")
+        "if (s_serial_claimed) return -1;", "if (s_host_console.suspended) return -1;",
+        "usb_serial_jtag_driver_uninstall()")
 uart_begin = console.split("static int debug_uart_begin(void)", 1)[1].split(
     "static int debug_uart_end(void)", 1)[0]
 uart_end = console.split("static int debug_uart_end(void)", 1)[1].split(

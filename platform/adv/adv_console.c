@@ -21,6 +21,7 @@
 static adv_usb_console_handoff_t s_host_console;
 static _lock_t s_output_lock;
 static bool s_uart_installed, s_uart_active, s_uart_pins;
+static bool s_serial_claimed;
 static vprintf_like_t s_previous_log;
 
 static int uart_log(const char *format, va_list args)
@@ -116,6 +117,7 @@ int adv_console_suspend_for_usb(void)
 {
     /* A failed UAC teardown may leave the foreground shell usable locally.
      * Refuse a competing MSC handoff until that host lease has been released. */
+    if (s_serial_claimed) return -1;
     if (s_host_console.suspended) return -1;
     if (!usb_serial_jtag_is_driver_installed()) return 0;
 
@@ -130,6 +132,74 @@ int adv_console_suspend_for_usb(void)
 int adv_console_resume_after_usb(void)
 {
     return adv_console_prepare();
+}
+
+/* stdin is unbuffered and the resident shell is not reading during an app.
+ * Keep using VFS RX: its newline converter can retain one lookahead byte. */
+static mini_result_t usb_serial_open(void *ctx, const char *endpoint, minishell_backend_serial_t *out)
+{
+    (void)ctx;
+    if (!out || !endpoint) return MINI_ERR_INVALID;
+    *out = MINISHELL_BACKEND_SERIAL_INVALID;
+    if (strcmp(endpoint, "usb:jtag")) return MINI_ERR_UNSUPPORTED;
+    if (s_serial_claimed) return MINI_ERR_TOO_MANY_OPEN;
+    if (s_host_console.suspended || s_uart_active || !usb_serial_jtag_is_driver_installed()) return MINI_ERR_NOT_READY;
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
+    s_serial_claimed = true; *out = 1u; return MINI_OK;
+}
+static mini_result_t usb_serial_transfer(minishell_backend_serial_t handle, void *buffer,
+                                         uint32_t size, uint32_t *out, uint32_t timeout, bool writing)
+{
+    if (!out) return MINI_ERR_INVALID;
+    *out = 0;
+    if (handle != 1u || !s_serial_claimed) return MINI_ERR_BAD_HANDLE;
+    if (!size) return MINI_OK;
+    if (!buffer) return MINI_ERR_INVALID;
+    uint64_t start = adv_monotonic_us(NULL);
+    for (;;) {
+        if (s_host_console.suspended || s_uart_active || !usb_serial_jtag_is_driver_installed()) return MINI_ERR_NOT_READY;
+        int n = 0;
+        if (writing) {
+            uint32_t chunk = size > 128u ? 128u : size;
+            _lock_acquire_recursive(&s_output_lock);
+            n = usb_serial_jtag_write_bytes(buffer, chunk, 0);
+            _lock_release_recursive(&s_output_lock);
+        } else {
+            int ch = fgetc(stdin);
+            if (ch != EOF) { ((uint8_t *)buffer)[0] = (uint8_t)ch; n = 1; }
+            else clearerr(stdin);
+        }
+        if (n > 0) { *out = (uint32_t)n; return MINI_OK; }
+        if (n < 0) return MINI_ERR_IO;
+        if (timeout == MINI_WAIT_NONE || (timeout != MINI_WAIT_FOREVER &&
+            adv_monotonic_us(NULL) - start >= (uint64_t)timeout * 1000u)) return MINI_ERR_TIMEOUT;
+        vTaskDelay(1u);
+    }
+}
+static mini_result_t usb_serial_read(void *ctx, minishell_backend_serial_t h, void *buf,
+                                     uint32_t size, uint32_t *out, uint32_t timeout)
+{ (void)ctx; return usb_serial_transfer(h, buf, size, out, timeout, false); }
+static mini_result_t usb_serial_write(void *ctx, minishell_backend_serial_t h, const void *buf,
+                                      uint32_t size, uint32_t *out, uint32_t timeout)
+{ (void)ctx; return usb_serial_transfer(h, (void *)buf, size, out, timeout, true); }
+static mini_result_t usb_serial_close(void *ctx, minishell_backend_serial_t h)
+{
+    (void)ctx; if (h != 1u || !s_serial_claimed) return MINI_ERR_BAD_HANDLE;
+#if CONFIG_LIBC_STDIN_LINE_ENDING_CRLF
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_CRLF);
+#elif CONFIG_LIBC_STDIN_LINE_ENDING_CR
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_CR);
+#else
+    usb_serial_jtag_vfs_set_rx_line_endings(ESP_LINE_ENDINGS_LF);
+#endif
+    s_serial_claimed = false; return MINI_OK;
+}
+void adv_serial_configure(minishell_services_port_t *port)
+{
+    if (!port) return;
+    port->serial_capabilities = MINI_SERIAL_CAP_READ | MINI_SERIAL_CAP_WRITE;
+    port->serial_open = usb_serial_open; port->serial_read = usb_serial_read;
+    port->serial_write = usb_serial_write; port->serial_close = usb_serial_close;
 }
 
 static const adv_usb_console_ops_t s_host_console_ops = {

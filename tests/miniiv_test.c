@@ -1,0 +1,72 @@
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#define main miniiv_main
+#include "../apps/miniiv/miniiv.c"
+#undef main
+static mini_api_t api;
+static const char *input;
+static char output[8192]; static uint32_t out_len;
+static uint32_t duty, samples[2], closed_adc, closed_pwm, closed_serial, writes, fail_read, cleanup_fails;
+static int write_timeouts, fail_second_adc, abort_after;
+static uint64_t now_us, set_time;
+static int check_set_delay;
+const mini_api_t *mini_api_get(void) { return &api; }
+static mini_result_t serial_open(const char *ep, mini_serial_t *s) { assert(!strcmp(ep,"usb:jtag")); *s=1; return MINI_OK; }
+static mini_result_t serial_read(mini_serial_t s, void *buf, uint32_t size, uint32_t *n, uint32_t t)
+{ assert(s==1 && size==1 && t==25); if (!*input) { *n=0; now_us+=25000; return MINI_ERR_TIMEOUT; } *(char *)buf=*input++; *n=1; return MINI_OK; }
+static mini_result_t serial_write(mini_serial_t s, const void *buf, uint32_t size, uint32_t *n, uint32_t t)
+{ assert(s==1 && t==25); if (check_set_delay) { if (strstr((const char *)buf,"OK ")) assert(now_us-set_time>=500000u); check_set_delay=0; } ++writes; if (write_timeouts>0) { --write_timeouts; *n=0; now_us+=25000; return MINI_ERR_TIMEOUT; } *n=size>3 ? 3 : size; assert(out_len+*n<sizeof(output)); memcpy(output+out_len,buf,*n); out_len+=*n; output[out_len]=0; if (strstr(output,"ERR")) assert(duty==0); return MINI_OK; }
+static mini_result_t serial_close(mini_serial_t s) { assert(s==1); ++closed_serial; return MINI_OK; }
+static mini_result_t pwm_open(const mini_pwm_config_t *c, mini_pwm_t *h, uint32_t *f)
+{ assert(c->line_id==4 && c->frequency_hz==10000 && c->resolution_bits==12); *h=2; *f=10000; duty=0; return MINI_OK; }
+static mini_result_t pwm_set(mini_pwm_t h, uint32_t d)
+{ assert(h==2 && d<=3584); duty=d; if (d) { set_time=now_us; check_set_delay=1; } if (cleanup_fails && d==0) return MINI_ERR_IO; return MINI_OK; }
+static mini_result_t pwm_close(mini_pwm_t h) { assert(h==2); ++closed_pwm; return MINI_OK; }
+static mini_result_t adc_open(const mini_adc_config_t *c, mini_adc_t *h)
+{ assert(c->line_id==5 || c->line_id==6); if (fail_second_adc && c->line_id==5) return MINI_ERR_IO; *h=c->line_id; return MINI_OK; }
+static mini_result_t adc_read(mini_adc_t h, mini_adc_sample_t *s)
+{ assert(h==5 || h==6); if (fail_read) return MINI_ERR_IO; unsigned i=h==6?0:1; ++samples[i]; s->raw=i?123:456; s->millivolts=i?200:700; s->millivolts_valid=i?0:1; return MINI_OK; }
+static mini_result_t adc_close(mini_adc_t h) { assert(h==5 || h==6); ++closed_adc; return MINI_OK; }
+static mini_result_t read_key(mini_key_event_t *ev, uint32_t timeout)
+{ assert(timeout==MINI_WAIT_NONE); if (abort_after>0 && --abort_after==0) { ev->type=MINI_KEY_EVENT_SPECIAL; ev->key=MINI_KEY_ESCAPE; return MINI_OK; } return MINI_ERR_TIMEOUT; }
+static uint64_t mono(void) { now_us+=1000; return now_us; }
+static mini_result_t sleep_ms(uint32_t ms) { now_us+=(uint64_t)ms*1000u; return MINI_OK; }
+static void reset(const char *text)
+{ input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; }
+int main(void)
+{
+    command_t c=parse_command("42 SET 3584"); assert(c.id==42 && c.code==3584 && c.kind==CMD_SET);
+    assert(parse_command("42 SET 3585").kind==CMD_BAD);
+    assert(parse_command("4294967296 HELLO").id==0);
+    assert(parse_command("123 READ x").kind==CMD_BAD && parse_command("123 READ x").id==123);
+    assert(parse_command("1 SET -1").kind==CMD_BAD && parse_command("1 SET 1x").kind==CMD_BAD);
+    mini_serial_api_t serial={.struct_size=sizeof(serial),.capabilities=MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE,.open=serial_open,.read=serial_read,.write=serial_write,.close=serial_close};
+    mini_pwm_api_t pwm={.struct_size=sizeof(pwm),.capabilities=MINI_PWM_CAP_OUTPUT,.open=pwm_open,.set_duty=pwm_set,.close=pwm_close};
+    mini_adc_api_t adc={.struct_size=sizeof(adc),.capabilities=MINI_ADC_CAP_READ,.open=adc_open,.read=adc_read,.close=adc_close};
+    mini_time_location_api_t time={.struct_size=sizeof(time),.monotonic_us=mono,.sleep_ms=sleep_ms};
+    mini_key_input_api_t key={.struct_size=sizeof(key),.read=read_key};
+    mini_input_api_t in={.struct_size=sizeof(in),.capabilities=MINI_INPUT_CAP_KEY,.key=&key};
+    api=(mini_api_t){.api_version=MINISHELL_API_VERSION,.struct_size=sizeof(api),.serial=&serial,.pwm=&pwm,.adc=&adc,.time_location=&time,.input=&in};
+    reset("\n1 HELLO\r\n2 SET 2048\n3 READ\n4 STOP\n5 QUIT\n");
+    write_timeouts=2; assert(miniiv_main(0,NULL)==0 && duty==0 && closed_adc==2 && closed_pwm==1 && closed_serial==1);
+    assert(samples[0]==100 && samples[1]==100 && writes>5);
+    assert(strstr(output,"MIV1 1 OK 1\n") && strstr(output,"MIV1 2 OK 2048\n"));
+    assert(strstr(output,"MIV1 3 DATA 2048 45600 12300 70000 0 1 0\n"));
+    assert(strstr(output,"MIV1 4 OK 0\n") && strstr(output,"MIV1 5 OK 0\n"));
+    reset("8 SET 3585\n"); assert(miniiv_main(0,NULL)==4 && duty==0 && strstr(output,"MIV1 8 ERR command\n") && closed_adc==2);
+    reset(""); assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_serial==1);
+    reset("10 SET 123\n9 READ\n"); fail_read=1; assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 9 ERR read\n") && duty==0);
+    char long_line[128]; memset(long_line,'A',sizeof(long_line));
+    memcpy(long_line,"12 ",3); long_line[sizeof(long_line)-1]=0;
+    reset(long_line); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 12 ERR line\n"));
+    reset("7 HE\rLLO\n"); assert(miniiv_main(0,NULL)==4 && strstr(output,"MIV1 7 ERR line\n"));
+    reset(""); fail_second_adc=1; assert(miniiv_main(0,NULL)==3 && closed_adc==1 && closed_pwm==1 && closed_serial==1 && strstr(output,"MIV1 0 ERR setup\n"));
+    reset("2 SET 100\n"); write_timeouts=1000;
+    assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_pwm==1);
+    reset("2 SET 100\n"); abort_after=15;
+    assert(miniiv_main(0,NULL)==4 && duty==0 && closed_adc==2 && closed_pwm==1);
+    reset("1 QUIT\n"); cleanup_fails=1; assert(miniiv_main(0,NULL)==5 && closed_adc==2 && closed_pwm==1 && closed_serial==1);
+    api.struct_size=offsetof(mini_api_t,adc); assert(miniiv_main(0,NULL)==2);
+    return 0;
+}

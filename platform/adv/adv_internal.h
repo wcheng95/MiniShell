@@ -10,6 +10,7 @@
 extern "C" {
 #endif
 
+void adv_serial_configure(minishell_services_port_t *port);
 int adv_console_prepare(void);
 int adv_console_suspend_for_usb(void);
 int adv_console_resume_after_usb(void);

@@ -18,3 +18,73 @@ SET waits >=500 ms before acknowledgement; READ takes 100 samples per channel, s
 
 ## Tests / handoff
 Host unit tests for parsing, bounds, partial I/O, timeout/cleanup, both ADC channels, invalid calibration, error responses; Linux CTest, ADV build, external ELF build and inspect. Known baseline linux_serial_unit PTY test fails 10/10 on both d12e622 and 0f0edfc; do not weaken or change unrelated Linux serial test. Report any new failures separately. Hardware checks: shell input via USB, HELLO/SET/READ/STOP/QUIT, timeout and reopen, low GPIO4, battery/backlight, WebFS and old ELF regression. Commit one reviewable change on codex/T103-mini-iv-usb. AnaLab owns host program and measurement data, separate repo. No CT-02 changes.
+
+## Codex implementation handoff
+
+Status: REVIEW. Commit reference: the commit containing these notes on
+`codex/T103-mini-iv-usb`; the SHA is supplied in the push handoff.
+
+### Implementation summary and files changed
+
+Added ADV `usb:jtag` to the existing optional Serial service without public API
+or ABI changes. It claims the already-installed USB Serial/JTAG driver for the
+foreground app, rejects the suspended/unavailable path and blocks USB host/MSC
+handoff while claimed. Transfers use bounded nonblocking attempts and finite
+or infinite API deadlines with short reads/writes. The external `miniiv` app
+implements the bounded `MIV1` request/response protocol, guarded PWM4 and two
+simultaneous ADC channels, paired 100-sample sums, 500 ms SET settling, local
+Esc polling, a five-second command deadline and cleanup on errors and exit.
+Invalid calibrated sums are zero and their validity flags are clear.
+
+Changes are in `platform/adv/adv_console.c`, `adv_backend.c`, `adv_internal.h`,
+`apps/miniiv/`, `platform/adv/elf_apps/miniiv/`, `docs/api/serial-api.md`,
+`tests/miniiv_test.c`, `tests/adv_usb_console_boundary.py`, and `CMakeLists.txt`.
+
+### Behavior and invariants preserved
+
+The resident shell sets `stdin` unbuffered and reads it synchronously; ESP-IDF's
+USB VFS has a newline-conversion lookahead. The Serial claim continues using
+that VFS input so lookahead is not lost, switches it to raw newline mode only
+while claimed, and restores the configured shell mode at close. Driver TX is
+sent in bounded chunks; each protocol response fits one provider chunk and is
+preceded by a newline so a host can discard other output. Diagnostics remain
+shared output. Neither USB Host CDC nor UART0 is used by this provider. Existing
+host/MSC suspension paths are rejected during the claim. No radio code,
+persisted data, ADC self-calibration, analog design, or CT-02 code changed.
+The app always attempts duty zero before reporting an operation failure and on
+cleanup; a cleanup error is reported through the console when available.
+
+### Tests and results
+
+- `cmake -S . -B build-linux && cmake --build build-linux -j4` — passed.
+- `ctest --test-dir build-linux --output-on-failure` — 136/137 passed on the
+  final full run. The only failure was the known baseline `linux_serial_unit`
+  PTY timeout assertion at `tests/linux_serial_test.c:67`; prior baseline work
+  reproduced it 10/10 on both main and T102. No Linux serial test or provider
+  was changed. The first T103 full run also exposed a source-text boundary
+  assertion tied to the old USB handoff guard; the existing check was retained
+  and extended to verify the new serial claim guard. It passes in the final run.
+- Following the final test extension, `cmake --build build-linux -j4 && ctest
+  --test-dir build-linux -R '^(miniiv|adv_usb_console_boundary)$' --output-on-failure`
+  passed 2/2. Mini-IV host tests exercise parsing/bounds, fragmented reads and
+  writes, finite write timeout, idle timeout, both channels, invalid mV flags,
+  500 ms settling, malformed/error replies, setup failure, Esc and cleanup.
+- `source /home/wei/projects/esp-idf/export.sh && idf.py -C platform/adv build`
+  passed. `idf.py -C platform/adv/elf_apps/miniiv elf` passed, and `python3
+  tests/minicw_elf_inspect.py platform/adv/elf_apps/miniiv/build/miniiv.app.elf`
+  passed: only `mini_api_get` imported; 38 loader-mapped relocations; aligned
+  sections. The new ELF project required registry access for the pinned loader.
+
+### Hardware/manual validation and risks
+
+No hardware acceptance is claimed. Flash resident firmware once, upload
+`miniiv.app.elf` as `/flash/apps/miniiv.elf`, and verify connector wiring,
+polarity and actual ADC voltage before attaching the passive board. Test shell
+launch via USB and keyboard, HELLO/SET/READ/STOP/QUIT, local Esc, idle timeout,
+reopen and GPIO4 low; also check battery/backlight, WebFS, old ELF, and QMX/MSC
+behavior after release. The duty guard is not overvoltage protection. Serial
+unplug detection is not guaranteed, and shared diagnostic output or host TX
+backpressure can interrupt a transaction; a host must ignore unrelated lines.
+If a driver cleanup call itself fails the app reports it but cannot guarantee
+physical output state. The five-second deadline includes receipt of a complete
+command, not the bounded measurement time.

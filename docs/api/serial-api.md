@@ -43,5 +43,17 @@ restore it on close, and releases the fd even if restoration fails after
 disconnect. No Linux fd is public.
 
 There is no device discovery, protocol parsing, cross-process tty arbitration,
-or reconnect policy. ADV has no public Serial provider in T019 and exposes a
-NULL service; its private UAC companion CDC handle is not reused.
+or reconnect policy.
+
+## ADV provider
+
+The explicit endpoint `usb:jtag` uses the resident USB Serial/JTAG driver and
+allows one foreground claim. During the claim, unbuffered VFS stdin retains the
+console's lookahead and is switched to raw newline mode; the shell does not read
+it until the claim closes, when its configured newline mode is restored. Writes
+use the installed driver and may be partial. USB host and MSC handoff are
+rejected while claimed, and open fails while the driver is unavailable or the
+console is suspended. Console and diagnostic output can share the stream;
+applications must frame responses and tolerate unrelated output. USB unplug
+may appear as a timeout rather than an immediate disconnect. The private UAC
+companion CDC handle is not reused.
