@@ -88,3 +88,61 @@ backpressure can interrupt a transaction; a host must ignore unrelated lines.
 If a driver cleanup call itself fails the app reports it but cannot guarantee
 physical output state. The five-second deadline includes receipt of a complete
 command, not the bounded measurement time.
+
+## Hardware-failure diagnostic follow-up
+
+Architect reported that `miniiv.elf` loads but returns to the shell without an
+`MIV1` response; subsequent HELLO reaches the shell. This symptom does not
+identify the failing stage. Added console/system diagnostics for required API
+availability and individual API presence, Serial/PWM/ADC6/ADC5 opens, initial
+PWM zero, READY, non-timeout serial read errors/counts, idle timeout, exit
+reason/result and each attempted cleanup operation. If no API table or output
+service exists, the application cannot itself print diagnostics.
+
+The app holds PWM at zero while waiting up to 60 seconds for the first HELLO;
+commands other than HELLO receive `ERR hello_required` without activating PWM.
+After successful HELLO the five-second command watchdog remains. Tests cover
+initial and post-HELLO timeouts, delayed HELLO, blocked pre-HELLO SET, each
+open failure, read failure, cleanup, and the original protocol behavior.
+
+### Foreground USB read investigation and firmware requirement
+
+The external ELF runs in the `mini-app` FreeRTOS task while the shell waits in
+`run_task()`. ESP-IDF 5.5 `esp_reent_init()` points the task's Newlib standard
+streams at the global `_GLOBAL_REENT` streams. `adv_console_prepare()` makes
+that shared stdin unbuffered and sets the USB VFS nonblocking flag; the VFS
+read callback uses the installed USB Serial/JTAG RX ring and may retain a
+newline-conversion lookahead. The foreground provider reads that same stdin
+and switches its newline conversion only during the claim. This source review
+supports the ownership design but does **not** establish that USB input works
+on the actual device; a host fake cannot validate the USB hardware path.
+
+The previous provider treated every `fgetc()` EOF as a timeout, hiding hard
+errors including ESP-IDF's disconnected path. It now clears `errno` before
+reading, treats only `EAGAIN`/`EWOULDBLOCK` as no-data, and returns
+`MINI_ERR_IO` for other read failures. This is a resident firmware change:
+**flash the newly built resident firmware**, then upload the newly built
+`miniiv.app.elf` as `/flash/apps/miniiv.elf`. A host stream test checks no-data,
+sequential shared-stream reads, return to shell-style reading, and hard error;
+it does not simulate ESP-IDF's USB VFS or hardware connection state.
+
+### Verification and outstanding hardware work
+
+- `cmake -S . -B build-linux && cmake --build build-linux -j4` — passed.
+- `ctest --test-dir build-linux --output-on-failure` — 138/138 passed on this
+  run, including the previously intermittent baseline Linux serial test.
+- After the final diagnostic edit, `cmake --build build-linux -j4 && ctest
+  --test-dir build-linux -R '^(miniiv|adv_usb_serial_read|adv_usb_console_boundary)$'
+  --output-on-failure` — 3/3 passed.
+- `source /home/wei/projects/esp-idf/export.sh && idf.py -C platform/adv build`
+  passed. `idf.py -C platform/adv/elf_apps/miniiv elf` passed after the final
+  app edit; `python3 tests/minicw_elf_inspect.py
+  platform/adv/elf_apps/miniiv/build/miniiv.app.elf` passed with sole resident
+  import `mini_api_get` and aligned loader sections.
+
+Retest on ADV with a safe, verified wiring setup: capture the stage diagnostics
+and READY, send `<id> HELLO` within 60 seconds, then test the five-second
+watchdog, GPIO4 low, exit and reopen. Capture `serial read failure` and its
+numeric result if it occurs; verify normal shell USB input after release. The
+actual cause of the reported early exit and the foreground USB RX path remain
+unconfirmed until this test; no hardware success is claimed.

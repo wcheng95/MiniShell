@@ -1053,3 +1053,8 @@ add_executable(miniiv_test tests/miniiv_test.c)
 target_include_directories(miniiv_test PRIVATE include)
 target_compile_options(miniiv_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
 add_test(NAME miniiv COMMAND miniiv_test)
+
+add_executable(adv_usb_serial_read_test tests/adv_usb_serial_read_test.c)
+target_include_directories(adv_usb_serial_read_test PRIVATE include)
+target_compile_options(adv_usb_serial_read_test PRIVATE -Wall -Wextra -Werror -Wpedantic)
+add_test(NAME adv_usb_serial_read COMMAND adv_usb_serial_read_test)

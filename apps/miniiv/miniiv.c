@@ -4,6 +4,7 @@
 #include "minishell/api.h"
 #define FIELD_END(t,f) (offsetof(t,f)+sizeof(((t *)0)->f))
 #define IDLE_US 5000000u
+#define INITIAL_US 60000000u
 #define LINE_CAP 96u
 #define SAMPLE_COUNT 100u
 
@@ -37,6 +38,18 @@ static void num(line_t *l, uint32_t v)
 {
     char b[10]; unsigned n=0; do { b[n++]=(char)('0'+v%10u); v/=10u; } while(v);
     while(n && l->len+1u<sizeof(l->text)) l->text[l->len++]=b[--n];
+}
+static void diagnostic(const mini_api_t *api, const char *stage, int32_t result)
+{
+    if (!api || api->struct_size < FIELD_END(mini_api_t,console)) return;
+    line_t line={{0},0}; word(&line,"miniiv: "); word(&line,stage); word(&line," = ");
+    if (result<0) { word(&line,"-"); num(&line,0u-(uint32_t)result); }
+    else num(&line,(uint32_t)result);
+    word(&line,"\n"); line.text[line.len]=0;
+    if (api->console && api->console->struct_size>=FIELD_END(mini_console_api_t,write) && api->console->write)
+        api->console->write(line.text);
+    else if (api->system && api->system->struct_size>=FIELD_END(mini_system_api_t,write) && api->system->write)
+        api->system->write(line.text);
 }
 static mini_result_t send_line(const mini_api_t *api, mini_serial_t serial, line_t *line)
 {
@@ -103,50 +116,78 @@ static int has_services(const mini_api_t *a)
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv; const mini_api_t *api=mini_api_get();
-    if (!has_services(api)) return 2;
+    int available=has_services(api);
+    diagnostic(api,"required API availability",available);
+    if (api) {
+        diagnostic(api,"API Serial present",api->struct_size>=FIELD_END(mini_api_t,serial) && api->serial!=NULL);
+        diagnostic(api,"API PWM present",api->struct_size>=FIELD_END(mini_api_t,pwm) && api->pwm!=NULL);
+        diagnostic(api,"API ADC present",api->struct_size>=FIELD_END(mini_api_t,adc) && api->adc!=NULL);
+        diagnostic(api,"API Time present",api->struct_size>=FIELD_END(mini_api_t,time_location) && api->time_location!=NULL);
+    }
+    if (!available) { diagnostic(api,"exit: required API unavailable",2); return 2; }
     mini_serial_t serial=MINI_SERIAL_INVALID; mini_pwm_t pwm=MINI_PWM_INVALID;
     mini_adc_t adc6=MINI_ADC_INVALID, adc5=MINI_ADC_INVALID; int result=0;
     uint32_t actual=0, duty=0; const char *failure=NULL; uint32_t failure_id=0;
     mini_pwm_config_t pc={sizeof(pc),4,10000,12};
     mini_adc_config_t ac={sizeof(ac),6};
-    if (api->serial->open("usb:jtag",&serial)!=MINI_OK) return 3;
-    if (api->pwm->open(&pc,&pwm,&actual)!=MINI_OK || api->adc->open(&ac,&adc6)!=MINI_OK) goto setup_failure;
-    ac.line_id=5; if (api->adc->open(&ac,&adc5)!=MINI_OK) goto setup_failure;
+    const char *reason="normal"; mini_result_t stage=api->serial->open("usb:jtag",&serial);
+    diagnostic(api,"USB Serial open",stage);
+    if (stage!=MINI_OK) { diagnostic(api,"exit: USB Serial open failed",3); return 3; }
+    stage=api->pwm->open(&pc,&pwm,&actual); diagnostic(api,"PWM open",stage);
+    if (stage!=MINI_OK) { reason="PWM open"; goto setup_failure; }
+    stage=api->pwm->set_duty(pwm,0); diagnostic(api,"PWM initial zero",stage);
+    if (stage!=MINI_OK) { reason="PWM initial zero"; goto setup_failure; }
+    stage=api->adc->open(&ac,&adc6); diagnostic(api,"ADC6 open",stage);
+    if (stage!=MINI_OK) { reason="ADC6 open"; goto setup_failure; }
+    ac.line_id=5; stage=api->adc->open(&ac,&adc5); diagnostic(api,"ADC5 open",stage);
+    if (stage!=MINI_OK) { reason="ADC5 open"; goto setup_failure; }
+    diagnostic(api,"READY; awaiting HELLO (60 seconds), duty",0);
     {
-        char input[LINE_CAP]; uint32_t len=0; int initial_lf=1, cr_seen=0; uint64_t last=api->time_location->monotonic_us();
+        char input[LINE_CAP]; uint32_t len=0; int initial_lf=1, cr_seen=0, hello=0; uint64_t last=api->time_location->monotonic_us();
         for (;;) {
-            if (escaped(api)) { result=4; break; }
-            if (api->time_location->monotonic_us()-last>=IDLE_US) { result=4; break; }
+            if (escaped(api)) { reason="local Esc"; result=4; break; }
+            if (api->time_location->monotonic_us()-last >= (hello ? IDLE_US : INITIAL_US)) {
+                reason=hello ? "idle timeout" : "initial HELLO timeout";
+                diagnostic(api,reason,MINI_ERR_TIMEOUT); result=4; break;
+            }
             char ch=0; uint32_t n=0; mini_result_t r=api->serial->read(serial,&ch,1,&n,25);
             if (r==MINI_ERR_TIMEOUT) continue;
-            if (r!=MINI_OK || n!=1) { result=4; break; }
+            if (r!=MINI_OK || n!=1) {
+                diagnostic(api,"serial read failure",r); diagnostic(api,"serial read count",(int32_t)n);
+                reason="serial read failure"; result=4; break;
+            }
             if (ch=='\r') {
-                if (cr_seen) { input[len]=0; failure_id=parse_command(input).id; failure="line"; result=4; break; }
+                if (cr_seen) { input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break; }
                 cr_seen=1; continue;
             }
-            if (cr_seen && ch!='\n') { input[len]=0; failure_id=parse_command(input).id; failure="line"; result=4; break; }
+            if (cr_seen && ch!='\n') { input[len]=0; failure_id=parse_command(input).id; failure="line"; reason="invalid input line"; result=4; break; }
             cr_seen=0;
             if (initial_lf && ch=='\n') { initial_lf=0; continue; }
             initial_lf=0;
             if (ch!='\n') {
                 if (len+1u>=sizeof(input) || (unsigned char)ch<32u || (unsigned char)ch>126u) {
                     input[len]=0; command_t partial=parse_command(input);
-                    failure_id=partial.id; failure="line"; result=4; break;
+                    failure_id=partial.id; failure="line"; reason="invalid input line"; result=4; break;
                 }
                 input[len++]=ch; continue;
             }
             input[len]=0; len=0; command_t c=parse_command(input);
             line_t out=reply(c.id,"OK ");
-            if (c.kind==CMD_BAD) { failure_id=c.id; failure="command"; result=4; break; }
-            if (c.kind==CMD_HELLO) num(&out,1);
+            if (c.kind==CMD_BAD) { failure_id=c.id; failure="command"; reason="invalid command"; result=4; break; }
+            if (!hello && c.kind!=CMD_HELLO) {
+                out=reply(c.id,"ERR hello_required");
+                if (send_line(api,serial,&out)!=MINI_OK) { reason="serial write failure"; result=4; break; }
+                continue;
+            }
+            if (c.kind==CMD_HELLO) { num(&out,1); hello=1; }
             else if (c.kind==CMD_SET) {
                 if (api->pwm->set_duty(pwm,c.code)!=MINI_OK || wait_settle(api)!=MINI_OK) {
-                    failure_id=c.id; failure="set"; result=4; break;
+                    failure_id=c.id; failure="set"; reason="SET failed or aborted"; result=4; break;
                 }
                 duty=c.code; num(&out,duty);
             } else if (c.kind==CMD_READ) {
                 measurements_t m; if (measure(api,adc6,adc5,&m)!=MINI_OK) {
-                    failure_id=c.id; failure="read"; result=4; break;
+                    failure_id=c.id; failure="read"; reason="ADC read failed or aborted"; result=4; break;
                 }
                 out=reply(c.id,"DATA "); num(&out,duty);
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.raw[j]); }
@@ -154,12 +195,12 @@ int main(int argc, char **argv)
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.valid[j]); }
             } else {
                 if (api->pwm->set_duty(pwm,0)!=MINI_OK) {
-                    failure_id=c.id; failure="stop"; result=4; break;
+                    failure_id=c.id; failure="stop"; reason="STOP failed"; result=4; break;
                 }
                 duty=0; num(&out,0);
             }
-            if (send_line(api,serial,&out)!=MINI_OK) { result=4; break; }
-            if (c.kind==CMD_QUIT) break;
+            if (send_line(api,serial,&out)!=MINI_OK) { reason="serial write failure"; result=4; break; }
+            if (c.kind==CMD_QUIT) { reason="QUIT"; break; }
             last=api->time_location->monotonic_us();
         }
     }
@@ -167,12 +208,13 @@ int main(int argc, char **argv)
 setup_failure:
     failure="setup"; result=3;
 cleanup:
-    if (pwm && api->pwm->set_duty(pwm,0)!=MINI_OK) result=5;
+    if (pwm) { stage=api->pwm->set_duty(pwm,0); diagnostic(api,"cleanup PWM zero",stage); if(stage!=MINI_OK) result=5; }
     if (failure) { line_t err=reply(failure_id,"ERR "); word(&err,failure); (void)send_line(api,serial,&err); }
-    if (adc5 && api->adc->close(adc5)!=MINI_OK) result=5;
-    if (adc6 && api->adc->close(adc6)!=MINI_OK) result=5;
-    if (pwm && api->pwm->close(pwm)!=MINI_OK) result=5;
-    if (result==5 && api->console && api->console->write) api->console->write("miniiv: cleanup failed\n");
-    if (api->serial->close(serial)!=MINI_OK) { if(api->console && api->console->write) api->console->write("miniiv: serial close failed\n"); result=5; }
+    if (adc5) { stage=api->adc->close(adc5); diagnostic(api,"cleanup ADC5",stage); if(stage!=MINI_OK) result=5; }
+    if (adc6) { stage=api->adc->close(adc6); diagnostic(api,"cleanup ADC6",stage); if(stage!=MINI_OK) result=5; }
+    if (pwm) { stage=api->pwm->close(pwm); diagnostic(api,"cleanup PWM",stage); if(stage!=MINI_OK) result=5; }
+    stage=api->serial->close(serial); diagnostic(api,"cleanup USB Serial",stage); if(stage!=MINI_OK) result=5;
+    diagnostic(api,reason,result);
+    diagnostic(api,"exit result",result);
     return result;
 }

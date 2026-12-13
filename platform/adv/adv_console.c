@@ -14,6 +14,7 @@
 #include "freertos/task.h"
 
 #include "adv_internal.h"
+#include "adv_usb_serial_read.h"
 #include "adv_usb_console_handoff.h"
 #include "platform_backend.h"
 #include "shell_completion.h"
@@ -165,9 +166,9 @@ static mini_result_t usb_serial_transfer(minishell_backend_serial_t handle, void
             n = usb_serial_jtag_write_bytes(buffer, chunk, 0);
             _lock_release_recursive(&s_output_lock);
         } else {
-            int ch = fgetc(stdin);
-            if (ch != EOF) { ((uint8_t *)buffer)[0] = (uint8_t)ch; n = 1; }
-            else clearerr(stdin);
+            mini_result_t r = adv_usb_serial_read_one(stdin, (uint8_t *)buffer);
+            if (r == MINI_OK) n = 1;
+            else if (r != MINI_ERR_TIMEOUT) return r;
         }
         if (n > 0) { *out = (uint32_t)n; return MINI_OK; }
         if (n < 0) return MINI_ERR_IO;
