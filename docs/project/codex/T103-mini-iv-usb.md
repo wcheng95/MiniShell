@@ -190,3 +190,57 @@ passed 3/3. The ELF build using `idf.py -C platform/adv/elf_apps/miniiv elf`
 passed; `python3 tests/minicw_elf_inspect.py
 platform/adv/elf_apps/miniiv/build/miniiv.app.elf` passed with sole import
 `mini_api_get` and valid loader alignment. No hardware result is claimed.
+
+## Serial capability root cause and provider composition fix
+
+Status: REVIEW; hardware verification remains outstanding. The ADV diagnostic
+reported Serial capabilities `0x2`, while all other validation checks passed.
+The failure is a deterministic later initialization overwrite, not a missing
+READ check in `miniiv`:
+
+1. `configure_services_port()` calls `adv_serial_configure()`, which assigns
+   mask `READ|WRITE` (3) and USB open/read/write/close callbacks.
+2. `minishell_platform_services_prepare()` copies that port, applies the WAV
+   provider, then calls `adv_audio_uac_configure()`. That function saves the
+   previous port as `base`, assigns `serial_capabilities = WRITE` (2), and
+   replaces open/write/close with QMX callbacks. It previously left the USB read
+   callback in place but masked out READ. The later speaker layer sets Audio
+   fields only.
+3. `minishell_services_configure()` copies the composed port. Its Serial
+   configure checks both the read callback and `(port mask & READ)`: although
+   the USB callback remained non-null, `2 & 1` is zero. It exposes mask 2 in
+   the public table. In addition, the old QMX open callback rejected
+   `usb:jtag`, so bypassing validation would not have fixed the transport.
+
+The locally built pre-fix Xtensa UAC object explicitly stored literal 2 at port
+capability offset `0x118` after copying the port. The checked-in header compiled
+for Xtensa yields port size `0x150` and offsets capabilities `0x118`, open
+`0x120`, read `0x124`, write `0x128`, close `0x12c`, consistent with that
+object and the backend copy. The code path explains the observed value without
+assuming a stale build, layout mismatch, or memory corruption. The actual
+flashed image hash was not available, so its identity and the absence of any
+additional hardware fault were not independently verified.
+
+The UAC Serial overlay now retains the base provider's READ capability when
+its open/read/close callbacks exist, delegates non-QMX opens and non-QMX handle
+operations to the base provider, and keeps QMX reads unsupported. The public
+Serial service still owns one foreground handle; the existing USB host/MSC
+handoff guard remains in place. No validation, PWM, ADC or Mini-IV protocol was
+changed. `tests/adv_qmx_serial_test.py` exercises the production UAC composition
+through the real Serial service: mask 3, USB open/read/write/close, QMX
+write-only routing, stale handles, mutual foreground claims, incomplete base
+provider handling and the existing QMX tests. `docs/api/serial-api.md` explains
+the endpoint-specific QMX read result.
+
+Verification: `cmake --build build-linux -j4 && ctest --test-dir build-linux
+--output-on-failure` passed 139/139 on this run. After the final regression
+test extension, `ctest --test-dir build-linux -R '^adv_qmx_serial$'
+--output-on-failure` passed. `source /home/wei/projects/esp-idf/export.sh &&
+idf.py -C platform/adv build` passed. The built resident
+`platform/adv/build/minishell_adv.bin` SHA-256 is
+`d8f90deb833daddf93b6adaa7eaed739463cc4bdd8ea61ae487831615cb7e329`.
+This fix is in resident firmware: flash the new resident, then retest with the
+existing diagnostic `miniiv.elf`. Confirm capability 3, successful USB
+HELLO/SET/READ/STOP/QUIT, idle timeout/reopen and GPIO low. Also verify QMX
+serial, FT8 audio and USB MSC/WebFS handoff after release. No hardware success
+is claimed.

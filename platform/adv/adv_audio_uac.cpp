@@ -458,11 +458,13 @@ bool acquire_session()
     if (!session_ready) release_unused();
     return session_ready;
 }
-mini_result_t serial_open(void *, const char *endpoint, minishell_backend_serial_t *out)
+mini_result_t serial_open(void *ctx, const char *endpoint, minishell_backend_serial_t *out)
 {
     if (!out) return MINI_ERR_INVALID;
     *out = MINISHELL_BACKEND_SERIAL_INVALID;
-    if (!endpoint || strcmp(endpoint, "serial:qmx") != 0) return MINI_ERR_INVALID;
+    if (!endpoint) return MINI_ERR_INVALID;
+    if (strcmp(endpoint, "serial:qmx") != 0)
+        return base.serial_open ? base.serial_open(ctx, endpoint, out) : MINI_ERR_INVALID;
     if (serial_reserved) return MINI_ERR_TOO_MANY_OPEN;
     if (!acquire_session()) return MINI_ERR_IO;
     if (discovery_held) {
@@ -485,12 +487,14 @@ mini_result_t serial_open(void *, const char *endpoint, minishell_backend_serial
     }
     return release_unused() ? MINI_ERR_NOT_READY : MINI_ERR_IO;
 }
-mini_result_t serial_write(void *, minishell_backend_serial_t serial, const void *data,
+mini_result_t serial_write(void *ctx, minishell_backend_serial_t serial, const void *data,
                            uint32_t size, uint32_t *out, uint32_t timeout)
 {
     if (!out) return MINI_ERR_INVALID;
     *out = 0;
-    if (serial != serial_handle || !serial_reserved) return MINI_ERR_BAD_HANDLE;
+    if (serial != serial_handle)
+        return base.serial_write ? base.serial_write(ctx, serial, data, size, out, timeout) : MINI_ERR_BAD_HANDLE;
+    if (!serial_reserved) return MINI_ERR_BAD_HANDLE;
     if (!size) return MINI_OK;
     if (!data || size > sizeof(CdcRequest::data)) return MINI_ERR_INVALID;
     TickType_t begin_tick = xTaskGetTickCount();
@@ -531,9 +535,19 @@ mini_result_t serial_write(void *, minishell_backend_serial_t serial, const void
         return MINI_ERR_IO;
     }
 }
-mini_result_t serial_close(void *, minishell_backend_serial_t serial)
+mini_result_t serial_read(void *ctx, minishell_backend_serial_t serial, void *data,
+                          uint32_t size, uint32_t *out, uint32_t timeout)
 {
-    if (serial != serial_handle || !serial_reserved) return MINI_ERR_BAD_HANDLE;
+    if (!out) return MINI_ERR_INVALID;
+    *out = 0;
+    if (serial == serial_handle) return serial_reserved ? MINI_ERR_UNSUPPORTED : MINI_ERR_BAD_HANDLE;
+    return base.serial_read ? base.serial_read(ctx, serial, data, size, out, timeout) : MINI_ERR_BAD_HANDLE;
+}
+mini_result_t serial_close(void *ctx, minishell_backend_serial_t serial)
+{
+    if (serial != serial_handle)
+        return base.serial_close ? base.serial_close(ctx, serial) : MINI_ERR_BAD_HANDLE;
+    if (!serial_reserved) return MINI_ERR_BAD_HANDLE;
     serial_reserved = false;
     return release_unused() ? MINI_OK : MINI_ERR_IO;
 }
@@ -656,7 +670,10 @@ extern "C" void adv_audio_uac_configure(minishell_services_port_t *port)
 {
     base = *port;
     port->serial_capabilities = MINI_SERIAL_CAP_WRITE;
+    if (base.serial_open && base.serial_read && base.serial_close)
+        port->serial_capabilities |= base.serial_capabilities & MINI_SERIAL_CAP_READ;
     port->serial_open = serial_open;
+    port->serial_read = serial_read;
     port->serial_write = serial_write;
     port->serial_close = serial_close;
     port->audio_capabilities |= MINI_AUDIO_CAP_RX;

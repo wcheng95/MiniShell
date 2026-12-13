@@ -40,9 +40,9 @@ assert 'prepare(' not in function('mini_result_t rx_start(')
 for done in ('capture_done', 'cdc_done', 'host_done'):
     assert f'xSemaphoreTake({done}, pdMS_TO_TICKS(5000)) != pdTRUE' in function('bool release()')
 configure = provider.split('extern "C" void adv_audio_uac_configure', 1)[1]
-assert 'port->serial_capabilities = MINI_SERIAL_CAP_WRITE;' in configure
+assert 'port->serial_capabilities |= base.serial_capabilities & MINI_SERIAL_CAP_READ;' in configure
 assert 'port->serial_write = serial_write;' in configure
-assert 'port->serial_read =' not in configure
+assert 'port->serial_read = serial_read;' in configure
 
 harness = r'''
 #include <algorithm>
@@ -149,6 +149,32 @@ harness += execute
 harness += r'''
 constexpr minishell_backend_audio_t handle = 0x554143u;
 minishell_services_port_t base = {};
+minishell_services_port_t mux_port = {};
+bool usb_claimed;
+unsigned usb_reads, usb_writes, usb_closes;
+extern "C" const minishell_services_port_t *minishell_services_port(void) { return &mux_port; }
+extern "C" void minishell_serial_service_configure(void);
+extern "C" const mini_serial_api_t *minishell_serial_service_api(void);
+static mini_result_t usb_open(void *,const char *endpoint,minishell_backend_serial_t *out) {
+    if (strcmp(endpoint,"usb:jtag")) return MINI_ERR_INVALID;
+    if (usb_claimed) return MINI_ERR_TOO_MANY_OPEN;
+    usb_claimed=true; *out=1; return MINI_OK;
+}
+static mini_result_t usb_read(void *,minishell_backend_serial_t h,void *data,uint32_t size,uint32_t *out,uint32_t timeout) {
+    if(h!=1 || !usb_claimed) return MINI_ERR_BAD_HANDLE;
+    assert(timeout==25);
+    assert(size && data); ((char *)data)[0]='X'; *out=1; ++usb_reads; return MINI_OK;
+}
+static mini_result_t usb_write(void *,minishell_backend_serial_t h,const void *data,uint32_t size,uint32_t *out,uint32_t timeout) {
+    if(h!=1 || !usb_claimed) return MINI_ERR_BAD_HANDLE;
+    assert(timeout==25);
+    assert(data && size); *out=1; ++usb_writes; return MINI_OK;
+}
+static mini_result_t usb_close(void *,minishell_backend_serial_t h) {
+    if(h!=1 || !usb_claimed) return MINI_ERR_BAD_HANDLE;
+    usb_claimed=false; ++usb_closes; return MINI_OK;
+}
+static mini_result_t rx_read(void *,minishell_backend_audio_t,void *,uint32_t,uint32_t *,uint32_t) { return MINI_ERR_UNSUPPORTED; }
 adv_uac_buffer_t *ring;
 std::atomic<bool> started{false};
 uint32_t rx_generation;
@@ -165,6 +191,26 @@ static void free_ring() { free(ring); ring = nullptr; }
 '''
 cases = r'''
 int main() {
+    mux_port.serial_capabilities=MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE;
+    mux_port.serial_open=usb_open; mux_port.serial_read=usb_read;
+    mux_port.serial_write=usb_write; mux_port.serial_close=usb_close;
+    adv_audio_uac_configure(&mux_port);
+    minishell_serial_service_configure();
+    const mini_serial_api_t *public_api=minishell_serial_service_api();
+    assert(public_api->capabilities==(MINI_SERIAL_CAP_READ|MINI_SERIAL_CAP_WRITE));
+    mini_serial_t public_handle=0, other=0; uint32_t public_count=0; char public_byte=0;
+    assert(public_api->open("usb:jtag",&public_handle)==MINI_OK);
+    assert(public_api->open("serial:qmx",&other)==MINI_ERR_TOO_MANY_OPEN);
+    assert(public_api->read(public_handle,&public_byte,1,&public_count,25)==MINI_OK && public_byte=='X' && public_count==1);
+    assert(public_api->write(public_handle,"Y",1,&public_count,25)==MINI_OK && public_count==1);
+    mini_serial_t old_handle=public_handle;
+    assert(public_api->close(public_handle)==MINI_OK && usb_reads==1 && usb_writes==1 && usb_closes==1);
+    assert(public_api->open("serial:qmx",&public_handle)==MINI_OK && public_handle!=old_handle);
+    assert(public_api->read(old_handle,&public_byte,1,&public_count,25)==MINI_ERR_BAD_HANDLE);
+    assert(public_api->open("usb:jtag",&other)==MINI_ERR_TOO_MANY_OPEN);
+    assert(public_api->read(public_handle,&public_byte,1,&public_count,25)==MINI_ERR_UNSUPPORTED && public_count==0);
+    assert(public_api->close(public_handle)==MINI_OK);
+    prepares=0; releases=0; now=0;
     minishell_backend_serial_t serial = 99;
     assert(serial_open(nullptr, "serial:qmx", nullptr) == MINI_ERR_INVALID);
     for (const char *endpoint : {"bad", "serial:other", ""}) {
@@ -286,11 +332,12 @@ int main() {
 }
 '''
 functions = '\n'.join(function(s) for s in ('bool release_unused()', 'bool acquire_session()',
-    'mini_result_t serial_open(', 'mini_result_t serial_write(', 'mini_result_t serial_close(',
+    'mini_result_t serial_open(', 'mini_result_t serial_write(', 'mini_result_t serial_read(', 'mini_result_t serial_close(',
     'void loss()', 'mini_result_t rx_open(', 'mini_result_t rx_start(',
     'mini_result_t rx_stop(', 'mini_result_t rx_close(',
     'extern "C" mini_result_t adv_qmx_discovery_begin(',
-    'extern "C" mini_result_t adv_qmx_discovery_end('))
+    'extern "C" mini_result_t adv_qmx_discovery_end(',
+    'extern "C" void adv_audio_uac_configure('))
 integration = r'''
 static mini_api_t api;
 static mini_serial_api_t serial_api;
@@ -388,7 +435,16 @@ static void test_late_attach() {
     }
 }
 '''
-cases = cases.rsplit('}', 1)[0] + 'test_late_attach();\n}\n'
+cases = cases.rsplit('}', 1)[0] + '''
+    test_late_attach();
+    mux_port = {};
+    mux_port.serial_capabilities = MINI_SERIAL_CAP_READ;
+    mux_port.serial_open = usb_open; mux_port.serial_close = usb_close;
+    adv_audio_uac_configure(&mux_port);
+    minishell_serial_service_configure();
+    assert(minishell_serial_service_api()->capabilities == MINI_SERIAL_CAP_WRITE);
+}
+'''
 parser = (root / 'apps/ft8/main/ft8_main.c').read_text().split('typedef struct {\n    AppController *app;', 1)[0]
 wrapper_path = Path(sys.argv[2]) if len(sys.argv) > 2 else root / 'platform/adv/main/ft8_static.c'
 wrapper = wrapper_path.read_text().split('int minishell_app_ft8_main', 1)[1]
@@ -408,7 +464,8 @@ with tempfile.TemporaryDirectory(prefix='t030-serial-') as temp:
     for i, source in enumerate((wrapper_source,
             root / 'apps/ft8/src/presentation_profile/presentation_profile.c',
             root / 'apps/ft8/src/radio_control/radio_control.c',
-            root / 'apps/ft8/src/radio_control/radio_qmx.c')):
+            root / 'apps/ft8/src/radio_control/radio_qmx.c',
+            root / 'core/minishell_services/serial_service.c')):
         obj = Path(temp) / f'part{i}.o'
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                         *include_args, '-c', str(source), '-o', str(obj)], check=True)

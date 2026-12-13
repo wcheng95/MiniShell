@@ -56,4 +56,6 @@ rejected while claimed, and open fails while the driver is unavailable or the
 console is suspended. Console and diagnostic output can share the stream;
 applications must frame responses and tolerate unrelated output. USB unplug
 may appear as a timeout rather than an immediate disconnect. The private UAC
-companion CDC handle is not reused.
+companion CDC handle is not reused. The `serial:qmx` endpoint remains
+write-only; reads on an open QMX stream return `MINI_ERR_UNSUPPORTED` even
+though the combined Serial service advertises READ for `usb:jtag`.
