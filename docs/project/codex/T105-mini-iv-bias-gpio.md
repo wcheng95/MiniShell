@@ -1,6 +1,6 @@
 # T105 — Mini-IV V1 bias GPIO bring-up
 
-Status: READY (2026-12-15 local). Follow AGENTS.md. Architect accepted AnaLab Mini-IV V1 topology and requests extending the existing application for G13/G15. T105 no-DUT baseline passed on pc-1 using the unchanged `mini_iv.py`: PWM 0..2048 in steps of 256; VOUT=1.67922 V, VCD=1.68004 V at 2048, maximum observed channel difference 0.82 mV; apparent signed current down to -8.2 µA with Rsense=99.92 Ω. This is console evidence, not independent accuracy calibration. No new CSV is required for this task. Intermittent launch corruption occurred before READY but manual protocol and later unchanged host sweep passed; do not redesign serial or claim a root cause/fix.
+Status: REVIEW (2026-12-15 local). Follow AGENTS.md. Architect accepted AnaLab Mini-IV V1 topology and requests extending the existing application for G13/G15. T105 no-DUT baseline passed on pc-1 using the unchanged `mini_iv.py`: PWM 0..2048 in steps of 256; VOUT=1.67922 V, VCD=1.68004 V at 2048, maximum observed channel difference 0.82 mV; apparent signed current down to -8.2 µA with Rsense=99.92 Ω. This is console evidence, not independent accuracy calibration. No new CSV is required for this task. Intermittent launch corruption occurred before READY but manual protocol and later unchanged host sweep passed; do not redesign serial or claim a root cause/fix.
 
 ## Scope
 
@@ -17,3 +17,28 @@ Extend `apps/miniiv/miniiv.c` using public `api->digital_io` only. See `include/
 Update `tests/miniiv_test.c`, `tests/miniiv_sessions_test.c` as appropriate; include mocks for Digital I/O, exact ordered open/write/close calls, all mode replies and invalid syntax/state, P-nonzero SET and non-OFF EXTEND rejection, N allowed standard sweep, partial open/write failure, STOP/QUIT/watchdog/Esc/transport failure cleanup, no leak across sessions, legacy no-GPIO mode and T104 terminal behavior unchanged. Do not weaken existing tests. Run Linux builds/CTest and ADV external ELF build/inspection following existing workflow. Report actual commands/results, and any known unrelated serial PTY failure separately. Update apps/miniiv/README.md with command semantics, safety limits and deployment instructions. Commit on codex/T105-mini-iv-bias-gpio, push review SHA, no auto-merge.
 
 Hardware acceptance with DUT disconnected: launch iv from miniterm, send 1 HELLO, 2 BIAS OFF, 3 BIAS N, 4 BIAS P, 5 BIAS OFF, 6 QUIT (use consecutive IDs; complete within existing watchdog or send periodic valid READ at duty zero while measuring). Verify G13 and G15 against ground using BM869s, then verify divider output relative to PES for example AB=77 and AB=43. If watchdog expires, relaunch rather than sending commands into shell. Verify PWM remains zero, cleanup and subsequent launch. Only after this acceptance connect BS170 for supervised N-type tests. P-type actual sweep is deferred. No additional data file needed for GPIO bring-up; record measured states in conversation and project documentation.
+
+## Codex handoff
+
+- `apps/miniiv/miniiv.c` adds session-local BIAS selection through public Digital I/O. G15 and G13 open LOW only on demand. The app tracks successful VEE changes independently so cleanup can unwind a failed final G13 write. STOP retains handles. With GPIO claimed, QUIT waits for output shutdown and GPIO closes before acknowledging. State conflicts return `ERR state`, selection errors return `ERR bias`, and shutdown failures on STOP/QUIT return `ERR stop` when possible.
+- `apps/miniiv/README.md` documents deployment, protocol and disconnected checks. `tests/miniiv_test.c` checks call order, failures, guards and cleanup. `tests/miniiv_sessions_test.c` adds two GPIO sessions after two legacy sessions and checks release before resident teardown. This packet records the handoff.
+- Legacy sessions retain existing PWM, ADC, MIV1, watchdog and terminal DATA/ERR handling without claiming GPIO. No API, backend, MiniFT8, host or format changes. No task deviations.
+
+### Local verification
+
+- `cmake -S . -B build-linux && cmake --build build-linux -j4` passed. Rebuilt with `cmake --build build-linux -j4` after adding resident session coverage.
+- `ctest --test-dir build-linux -R '^miniiv' --output-on-failure` passed 3/3.
+- `source /home/wei/projects/esp-idf/export.sh && idf.py -C platform/adv/elf_apps/miniiv elf` passed.
+- `python3 tests/minicw_elf_inspect.py platform/adv/elf_apps/miniiv/build/miniiv.app.elf` passed. Sole resident import `mini_api_get`, 162 mapped relocations, 12,372 bytes. `sha256sum platform/adv/elf_apps/miniiv/build/miniiv.app.elf` returned `07eaee54705922a35cbe086c67883be855de0595504b6dd4f95e0e579817e6d2`.
+- `ctest --test-dir build-linux --output-on-failure` passed 140/140 in 61.05 s. No serial PTY failure observed.
+
+### Remaining validation and commit
+
+Hardware acceptance above remains pending. Deploy only the external ELF as
+`/flash/apps/iv.elf`. Keep the DUT disconnected for mode changes and all P
+diagnostics. Writes are sequential and closed pins can float. Verify both
+rails, divider, zero PWM, exit and relaunch before supervised BS170 testing.
+The intermittent launch issue remains undiagnosed.
+
+Review commit is the single commit containing this handoff on
+`codex/T105-mini-iv-bias-gpio` (parent `2b45daa`).

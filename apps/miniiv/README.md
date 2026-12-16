@@ -1,8 +1,17 @@
 # Mini-IV USB measurement app
 
-Flash resident firmware containing the ADV `usb:jtag` Serial provider, then
-upload `platform/adv/elf_apps/miniiv/build/miniiv.app.elf` through WebFS to
-`/flash/apps/miniiv.elf`. Launch `miniiv` from the shell. A host sends ASCII
+On ADV with the existing USB Serial/JTAG, PWM, ADC and Digital I/O services,
+build the external app from the repository root.
+
+```sh
+source /home/wei/projects/esp-idf/export.sh
+idf.py -C platform/adv/elf_apps/miniiv elf
+python3 tests/minicw_elf_inspect.py platform/adv/elf_apps/miniiv/build/miniiv.app.elf
+```
+
+Upload `platform/adv/elf_apps/miniiv/build/miniiv.app.elf` through WebFS as
+`/flash/apps/iv.elf` and launch `iv`. No resident reflash is needed.
+A host sends ASCII
 newline-terminated commands with decimal request IDs; ignore blank and unrelated output.
 Each reply starts on a fresh line.
 
@@ -33,6 +42,46 @@ passive 270 Ω / 100 µF / 100 Ω board. The duty guard does not provide hardwar
 overvoltage protection. ADC6 measures V1 and ADC5 measures VDUT; no unloaded
 PWM reference, ADC self-calibration, current calculation or host-side fitting is
 performed on the device. Hardware behavior remains to be validated.
+
+## Bias GPIO bring-up
+
+**Disconnect the DUT before changing modes. Never connect a DUT in P mode.**
+With PWM at zero, send these lines from miniterm, starting after READY.
+
+```text
+1 HELLO       -> MIV1 1 OK 1
+2 BIAS OFF    -> MIV1 2 OK 0
+3 BIAS N      -> MIV1 3 OK 1
+4 BIAS P      -> MIV1 4 OK 2
+5 BIAS OFF    -> MIV1 5 OK 0
+6 QUIT        -> MIV1 6 OK 0
+```
+
+| Mode | G15 VEE (PES) | G13 VBIAS | SET range |
+| --- | --- | --- | --- |
+| OFF | LOW | LOW | 0–3584 by default |
+| N | LOW | HIGH | 0–3584 |
+| P | HIGH | LOW | 0 only |
+
+Sessions start logically OFF. Only the first valid BIAS command opens both
+outputs, initially LOW. Legacy sessions leave these pins unclaimed. BIAS
+requires HELLO, zero duty and no EXTEND. EXTEND requires OFF and stays active
+until exit. Invalid combinations end the session with `ERR state`. Missing
+Digital I/O or a failed selection returns `ERR bias` when transport permits.
+STOP needs no READ and restores zero duty and OFF while retaining open pins.
+
+Keep commands less than five seconds apart. Insert numbered READ commands at
+zero duty while measuring and renumber subsequent lines. After timeout,
+relaunch iv before sending more commands. Check G13 and G15 against ground
+with the BM869s, then check divider output relative to PES at AB=77 and AB=43.
+Verify zero PWM, cleanup and a fresh launch. Only after acceptance may a
+supervised BS170 test proceed in N mode. P sweeps remain disabled.
+
+Before switching rails the app drives G13 to the current G15 level. Writes
+are sequential and provide no physical protection. On exit, including Esc,
+timeout or error, the app attempts to drive both claimed pins LOW and zero
+PWM before release. Check cleanup diagnostics. Closed pins may float.
+Verify electrical state before connecting or rewiring a DUT.
 
 ## Supervised forward-diode extension
 

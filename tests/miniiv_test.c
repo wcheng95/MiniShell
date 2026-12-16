@@ -40,6 +40,84 @@ static uint64_t mono(void) { now_us+=1000; return now_us; }
 static mini_result_t sleep_ms(uint32_t ms) { now_us+=(uint64_t)ms*1000u; return MINI_OK; }
 static void reset(const char *text)
 { input=text; output[0]=0; out_len=0; duty=0; samples[0]=samples[1]=closed_adc=closed_pwm=closed_serial=writes=0; now_us=0; fail_read=cleanup_fails=opened_adc=nonzero_sets=0; write_timeouts=fail_second_adc=check_set_delay=abort_after=0; fail_serial_open=fail_pwm_open=fail_adc6_open=fail_serial_read=0; delay_input=0; diag_len=0; diagnostics[0]=0; raw_values[0]=456; raw_values[1]=123; mv_values[0]=700; mv_values[1]=200; valid_values[0]=1; valid_values[1]=0; check_terminal_zero=check_limit_zero=fail_terminal_write=0; mixed_high_count=0; }
+/* A/B open G15/G13, V/v and B/b drive high/low, X/Y close G13/G15. */
+static char trace[128];
+static unsigned calls, fail_at;
+static mini_result_t record(char op)
+{
+    assert(calls+1<sizeof(trace));
+    trace[calls++]=op; trace[calls]=0;
+    return calls==fail_at ? MINI_ERR_IO : MINI_OK;
+}
+static mini_result_t gpio_open(const mini_digital_io_config_t *cfg, mini_digital_io_t *h)
+{
+    assert(cfg->struct_size==sizeof(*cfg) && cfg->mode==MINI_DIGITAL_IO_MODE_OUTPUT && !cfg->initial_level);
+    assert(cfg->line_id==15 || cfg->line_id==13);
+    mini_result_t r=record(cfg->line_id==15?'A':'B');
+    if (r==MINI_OK) *h=cfg->line_id;
+    return r;
+}
+static mini_result_t gpio_write(mini_digital_io_t h,uint32_t level)
+{
+    assert((h==13 || h==15) && level<=1);
+    return record(h==15 ? (level?'V':'v') : (level?'B':'b'));
+}
+static mini_result_t gpio_close(mini_digital_io_t h)
+{
+    assert(h==13 || h==15);
+    return record(h==13?'X':'Y');
+}
+static void run_bias(int result,const char *expected,const char *response)
+{
+    assert(miniiv_main(0,NULL)==result && !duty && closed_pwm==1 && closed_adc==2 && closed_serial==1);
+    assert(!strcmp(trace,expected) && strstr(output,response));
+    calls=fail_at=0; trace[0]=0;
+}
+static void test_bias(void)
+{
+    mini_digital_io_api_t io={.struct_size=sizeof(io),.capabilities=MINI_DIGITAL_IO_CAP_OUTPUT,
+                              .open=gpio_open,.write=gpio_write,.close=gpio_close};
+    const char *n="1 HELLO\n2 BIAS N\n";
+    reset(n); run_bias(4,"","MIV1 2 ERR bias");
+    api.digital_io=&io;
+    io.struct_size=offsetof(mini_digital_io_api_t,close);
+    reset(n); run_bias(4,"","ERR bias"); io.struct_size=sizeof(io);
+    io.capabilities=0; reset(n); run_bias(4,"","ERR bias"); io.capabilities=MINI_DIGITAL_IO_CAP_OUTPUT;
+    io.write=NULL; reset(n); run_bias(4,"","ERR bias"); io.write=gpio_write;
+    reset("0 BIAS P\n1 HELLO\n2 QUIT\n"); run_bias(0,"","MIV1 2 OK 0");
+    reset("1 HELLO\n2 BIAS N x\n"); run_bias(4,"","ERR command");
+    reset("1 HELLO\n2 SET 1\n3 BIAS OFF\n"); run_bias(4,"","MIV1 3 ERR state");
+    reset("1 HELLO\n2 EXTEND\n3 BIAS N\n"); run_bias(4,"","ERR state");
+    reset("1 HELLO\n2 BIAS OFF\n3 BIAS N\n4 BIAS P\n5 BIAS OFF\n6 QUIT\n");
+    run_bias(0,"ABbb" "bB" "bVb" "Bvb" "bvbXY","MIV1 6 OK 0");
+    assert(strstr(output,"MIV1 2 OK 0\n\nMIV1 3 OK 1\n\nMIV1 4 OK 2\n\nMIV1 5 OK 0\n"));
+    reset("1 HELLO\n2 BIAS N\n3 SET 3584\n4 READ\n5 STOP\n6 EXTEND\n7 QUIT\n");
+    run_bias(0,"ABbBbvb" "bvbXY","MIV1 4 DATA 3584");
+    assert(strstr(output,"MIV1 5 OK 0") && strstr(output,"MIV1 6 OK 4095"));
+    reset("1 HELLO\n2 BIAS P\n3 SET 0\n4 STOP\n5 QUIT\n");
+    run_bias(0,"ABbVbBvbbvbXY","MIV1 4 OK 0");
+    reset("1 HELLO\n2 BIAS P\n3 SET 1\n"); run_bias(4,"ABbVbBvbXY","ERR state"); assert(!nonzero_sets);
+    reset("1 HELLO\n2 BIAS P\n3 EXTEND\n"); run_bias(4,"ABbVbBvbXY","ERR state");
+    reset("1 HELLO\n2 BIAS N\n3 EXTEND\n"); run_bias(4,"ABbBbvbXY","ERR state");
+    reset("1 HELLO\n2 BIAS N\n3 SET 3585\n"); run_bias(4,"ABbBbvbXY","ERR limit");
+    reset(n); run_bias(4,"ABbBbvbXY","MIV1 2 OK 1"); assert(strstr(diagnostics,"idle timeout"));
+    reset(n); abort_after=(int)strlen(n)+1; run_bias(4,"ABbBbvbXY","OK 1"); assert(strstr(diagnostics,"local Esc"));
+    reset("1 HELLO\n2 BIAS N\n3 READ\n"); fail_read=1; run_bias(4,"ABbBbvbXY","ERR read");
+    reset("1 HELLO\n2 BIAS N\n3 READ\n"); fail_terminal_write=1; run_bias(4,"ABbBbvbXY","MIV1 2 OK 1");
+    assert(strstr(diagnostics,"serial write failure"));
+    const char *failed[]={"A","ABvY","ABbbvbXY","ABbVbvbXY","ABbVbBvbXY"};
+    for (unsigned i=0;i<5;i++) {
+        reset("1 HELLO\n2 BIAS P\n"); fail_at=i+1;
+        run_bias(4,failed[i],"MIV1 2 ERR bias"); assert(!strstr(output,"MIV1 2 OK"));
+    }
+    reset("1 HELLO\n2 BIAS N\n3 STOP\n"); fail_at=5;
+    run_bias(4,"ABbBbvbbvbXY","MIV1 3 ERR stop");
+    for (unsigned i=5;i<=9;i++) {
+        reset("1 HELLO\n2 BIAS N\n3 QUIT\n"); fail_at=i;
+        run_bias(5,"ABbBbvbXY","MIV1 3 ERR stop"); assert(!strstr(output,"MIV1 3 OK"));
+    }
+    api.digital_io=NULL;
+}
 int main(void)
 {
     command_t c=parse_command("42 SET 3584"); assert(c.id==42 && c.code==3584 && c.kind==CMD_SET);
@@ -196,6 +274,7 @@ int main(void)
     assert(miniiv_main(0,NULL)==4 && strstr(output,"ERR limit") && duty==0);
     reset("1 HELLO\n2 EXTEND\n3 SET 4096\n"); valid_values[1]=1;
     assert(miniiv_main(0,NULL)==4 && strstr(output,"ERR limit") && duty==0);
+    test_bias();
     api.struct_size=offsetof(mini_api_t,adc); reset(""); assert(miniiv_main(0,NULL)==2 && strstr(diagnostics,"required API availability = 0"));
     return 0;
 }

@@ -13,7 +13,8 @@
 #define VOLTAGE_LIMIT_SUM 290000u
 #define DIFFERENTIAL_LIMIT_SUM 79936u
 
-typedef enum { CMD_BAD, CMD_HELLO, CMD_SET, CMD_READ, CMD_STOP, CMD_QUIT, CMD_EXTEND } command_kind_t;
+typedef enum { CMD_BAD, CMD_HELLO, CMD_SET, CMD_READ, CMD_STOP, CMD_QUIT, CMD_EXTEND, CMD_BIAS } command_kind_t;
+enum { BIAS_OFF, BIAS_N, BIAS_P };
 typedef struct { uint32_t id, code; command_kind_t kind; } command_t;
 static int decimal(const char **p, uint32_t *value)
 {
@@ -33,6 +34,9 @@ static command_t parse_command(const char *s)
     else if (!strcmp(s,"STOP")) c.kind=CMD_STOP;
     else if (!strcmp(s,"QUIT")) c.kind=CMD_QUIT;
     else if (!strcmp(s,"EXTEND")) c.kind=CMD_EXTEND;
+    else if (!strcmp(s,"BIAS OFF")) { c.kind=CMD_BIAS; c.code=BIAS_OFF; }
+    else if (!strcmp(s,"BIAS N")) { c.kind=CMD_BIAS; c.code=BIAS_N; }
+    else if (!strcmp(s,"BIAS P")) { c.kind=CMD_BIAS; c.code=BIAS_P; }
     else if (s[0]=='S' && s[1]=='E' && s[2]=='T' && s[3]==' ') {
         s+=4; if (decimal(&s,&c.code) && !*s) c.kind=CMD_SET;
     }
@@ -184,6 +188,62 @@ static int has_services(const mini_api_t *a)
     return ok;
 }
 
+typedef struct {
+    mini_digital_io_t vee, vbias;
+    uint32_t mode, vee_level;
+} bias_t;
+
+static int gpio_ok(const mini_api_t *api, const char *stage, mini_result_t r)
+{
+    if (r==MINI_OK) return 1;
+    diagnostic(api,stage,r);
+    return 0;
+}
+
+static int select_bias(const mini_api_t *api, bias_t *b, uint32_t mode)
+{
+    if (api->struct_size<FIELD_END(mini_api_t,digital_io)) return 0;
+    const mini_digital_io_api_t *io=api->digital_io;
+    if (!b->vee) {
+        if (!io || io->struct_size<FIELD_END(mini_digital_io_api_t,close) ||
+            !(io->capabilities & MINI_DIGITAL_IO_CAP_OUTPUT) ||
+            !io->open || !io->write || !io->close)
+            return gpio_ok(api,"Digital I/O unavailable",MINI_ERR_UNSUPPORTED);
+        mini_digital_io_config_t cfg={sizeof(cfg),15,MINI_DIGITAL_IO_MODE_OUTPUT,0};
+        mini_digital_io_t line=MINI_DIGITAL_IO_INVALID;
+        if (!gpio_ok(api,"open G15",io->open(&cfg,&line))) return 0;
+        b->vee=line;
+        cfg.line_id=13;
+        if (!gpio_ok(api,"open G13",io->open(&cfg,&line))) return 0;
+        b->vbias=line;
+    }
+    /* Track VEE separately so a failed final write can unwind the new rail. */
+    if (!gpio_ok(api,"deassert G13",io->write(b->vbias,b->vee_level))) return 0;
+    uint32_t vee=mode==BIAS_P;
+    if (vee!=b->vee_level) {
+        if (!gpio_ok(api,"write G15",io->write(b->vee,vee))) return 0;
+        b->vee_level=vee;
+    }
+    if (!gpio_ok(api,"write G13",io->write(b->vbias,mode==BIAS_N))) return 0;
+    b->mode=mode;
+    return 1;
+}
+
+static int bias_off(const mini_api_t *api, bias_t *b)
+{
+    if (!b->vee) return 1;
+    const mini_digital_io_api_t *io=api->digital_io;
+    int ok=1;
+    if (b->vbias)
+        ok &= gpio_ok(api,"deassert G13",io->write(b->vbias,b->vee_level));
+    if (gpio_ok(api,"zero G15",io->write(b->vee,0))) b->vee_level=0;
+    else ok=0;
+    if (b->vbias)
+        ok &= gpio_ok(api,"zero G13",io->write(b->vbias,0));
+    if (ok) b->mode=BIAS_OFF;
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv; const mini_api_t *api=mini_api_get();
@@ -196,6 +256,7 @@ int main(int argc, char **argv)
         diagnostic(api,"API Time present",api->struct_size>=FIELD_END(mini_api_t,time_location) && api->time_location!=NULL);
     }
     if (!available) { diagnostic(api,"exit: required API unavailable",2); return 2; }
+    bias_t bias={0}; int pending_quit=0;
     mini_serial_t serial=MINI_SERIAL_INVALID; mini_pwm_t pwm=MINI_PWM_INVALID;
     mini_adc_t adc6=MINI_ADC_INVALID, adc5=MINI_ADC_INVALID; int result=0;
     uint32_t actual=0, duty=0; const char *failure=NULL; uint32_t failure_id=0;
@@ -263,7 +324,16 @@ int main(int argc, char **argv)
             if (c.kind==CMD_BAD) { failure_id=c.id; failure="command"; reason="invalid command"; result=4; break; }
             int shutdown_failed=0, terminal_read=0;
             if (c.kind==CMD_HELLO) { num(&out,1); hello=1; readback=0; }
-            else if (c.kind==CMD_EXTEND) { extended=1; readback=0; num(&out,EXTENDED_LIMIT); }
+            else if ((c.kind==CMD_BIAS && (duty || extended)) ||
+                     (c.kind==CMD_EXTEND && bias.mode!=BIAS_OFF) ||
+                     (c.kind==CMD_SET && bias.mode==BIAS_P && c.code)) {
+                failure_id=c.id; failure="state"; reason="invalid bias state"; result=4; break;
+            } else if (c.kind==CMD_BIAS) {
+                if (!select_bias(api,&bias,c.code)) {
+                    failure_id=c.id; failure="bias"; reason="BIAS failed"; result=4; break;
+                }
+                num(&out,bias.mode);
+            } else if (c.kind==CMD_EXTEND) { extended=1; readback=0; num(&out,EXTENDED_LIMIT); }
             else if (c.kind==CMD_SET) {
                 if (c.code>(extended ? EXTENDED_LIMIT : DEFAULT_LIMIT)) {
                     failure_id=c.id; failure="limit"; reason="duty limit"; result=4; break;
@@ -304,7 +374,12 @@ int main(int argc, char **argv)
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.mv[j]); }
                 for (unsigned j=0;j<2;j++) { word(&out," "); num(&out,m.valid[j]); }
             } else {
-                if (api->pwm->set_duty(pwm,0)!=MINI_OK) {
+                if (c.kind==CMD_QUIT && bias.vee) {
+                    pending_quit=1; failure_id=c.id; reason="QUIT"; break;
+                }
+                stage=api->pwm->set_duty(pwm,0);
+                int off=bias_off(api,&bias);
+                if (stage!=MINI_OK || !off) {
                     failure_id=c.id; failure="stop"; reason="STOP failed"; result=4; break;
                 }
                 duty=0; readback=0; num(&out,0);
@@ -328,12 +403,19 @@ int main(int argc, char **argv)
 setup_failure:
     failure="setup"; result=3;
 cleanup:
+    if (!bias_off(api,&bias)) result=5;
     if (pwm) {
         stage=api->pwm->set_duty(pwm,0); diagnostic(api,"cleanup PWM zero",stage);
         if(stage!=MINI_OK) {
             result=5; stage=api->pwm->close(pwm); diagnostic(api,"cleanup PWM",stage);
             pwm=MINI_PWM_INVALID;
         }
+    }
+    if (bias.vbias && !gpio_ok(api,"close G13",api->digital_io->close(bias.vbias))) result=5;
+    if (bias.vee && !gpio_ok(api,"close G15",api->digital_io->close(bias.vee))) result=5;
+    if (pending_quit) {
+        line_t out=reply(failure_id,result ? "ERR stop" : "OK 0");
+        if (send_line(api,serial,&out)!=MINI_OK && !result) { reason="serial write failure"; result=4; }
     }
     if (failure) { line_t err=reply(failure_id,"ERR "); word(&err,failure); (void)send_line(api,serial,&err); }
     if (adc5) { stage=api->adc->close(adc5); diagnostic(api,"cleanup ADC5",stage); if(stage!=MINI_OK) result=5; }
