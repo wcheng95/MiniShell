@@ -1,6 +1,6 @@
 # T105 — Mini-IV V1 bias GPIO bring-up
 
-Status: REVIEW (2026-12-15 local). Follow AGENTS.md. Architect accepted AnaLab Mini-IV V1 topology and requests extending the existing application for G13/G15. T105 no-DUT baseline passed on pc-1 using the unchanged `mini_iv.py`: PWM 0..2048 in steps of 256; VOUT=1.67922 V, VCD=1.68004 V at 2048, maximum observed channel difference 0.82 mV; apparent signed current down to -8.2 µA with Rsense=99.92 Ω. This is console evidence, not independent accuracy calibration. No new CSV is required for this task. Intermittent launch corruption occurred before READY but manual protocol and later unchanged host sweep passed; do not redesign serial or claim a root cause/fix.
+Status: TESTING (2026-12-15 local). Follow AGENTS.md. Architect accepted AnaLab Mini-IV V1 topology and requests extending the existing application for G13/G15. T105 no-DUT baseline passed on pc-1 using the unchanged `mini_iv.py`: PWM 0..2048 in steps of 256; VOUT=1.67922 V, VCD=1.68004 V at 2048, maximum observed channel difference 0.82 mV; apparent signed current down to -8.2 µA with Rsense=99.92 Ω. This is console evidence, not independent accuracy calibration. No new CSV is required for this task. Intermittent launch corruption occurred before READY but manual protocol and later unchanged host sweep passed; do not redesign serial or claim a root cause/fix.
 
 ## Scope
 
@@ -42,3 +42,8 @@ The intermittent launch issue remains undiagnosed.
 
 Review commit is the single commit containing this handoff on
 `codex/T105-mini-iv-bias-gpio` (parent `2b45daa`).
+
+
+## Supervisor review
+
+Reviewed commit `6129b0a3dde256771dc30220610f4ea580eb97cb` against T105 and current main: one commit, five in-scope files, no divergent main history. Verified public Digital I/O use, lazy GPIO ownership, ordered transitions, guards, cleanup paths and new regression assertions in the diff. Accepted reported local build/test results (not independently rerun by supervisor). Fast-forwarded main to implementation commit. Proceed to disconnected-DUT hardware acceptance; task is not COMPLETE. Legacy launch issue remains open; P-mode nonzero duty remains prohibited. QUIT acknowledges GPIO cleanup and PWM zero request, not subsequent legacy ADC/PWM/serial handle-close diagnostics; inspect diagnostics and real output state.
